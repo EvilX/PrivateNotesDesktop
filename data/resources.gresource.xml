@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <!-- GTK сам ищет значки в папке icons приложения. -->
+  <gresource prefix="/io/github/evilx/PrivateNotes/icons">
+    <file alias="scalable/apps/io.github.evilx.PrivateNotes.svg">io.github.evilx.PrivateNotes.svg</file>
+    <file alias="symbolic/apps/io.github.evilx.PrivateNotes-symbolic.svg">io.github.evilx.PrivateNotes-symbolic.svg</file>
+  </gresource>
+</gresources>

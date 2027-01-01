@@ -10,6 +10,7 @@ files=(
   "$share/applications/$id.desktop"
   "$share/metainfo/$id.metainfo.xml"
   "$share/icons/hicolor/scalable/apps/$id.svg"
+  "$share/icons/hicolor/symbolic/apps/$id-symbolic.svg"
 )
 if [ "${1:-}" = --remove ]; then
   rm -f "${files[@]}"
@@ -22,6 +23,7 @@ else
   sed -i "s|^Exec=.*|Exec=\"$prefix/bin/private-notes\"|" "${files[1]}"
   install -Dm644 "data/$id.metainfo.xml" "${files[2]}"
   install -Dm644 "data/$id.svg" "${files[3]}"
+  install -Dm644 "data/$id-symbolic.svg" "${files[4]}"
   echo "Установлено: ${files[0]}"
 fi
 update-desktop-database -q "$share/applications" 2>/dev/null || true

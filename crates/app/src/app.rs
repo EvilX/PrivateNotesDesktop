@@ -14,6 +14,8 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn run() -> glib::ExitCode {
+    gtk::gio::resources_register_include!("app.gresource")
+        .expect("ресурсы собраны вместе с программой");
     i18n::load();
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_startup(|_| {
