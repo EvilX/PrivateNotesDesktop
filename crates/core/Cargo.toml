@@ -5,7 +5,8 @@ edition.workspace = true
 
 [dependencies]
 rusqlite = { version = "0.44", features = ["bundled", "uuid"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+serde = { version = "1", features = ["derive"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 
 [dev-dependencies]
