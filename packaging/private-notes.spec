@@ -3,7 +3,7 @@
 %global app_id io.github.evilx.PrivateNotes
 
 Name:           private-notes
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        Notes on your own server, available offline
 License:        Apache-2.0
@@ -62,6 +62,11 @@ cargo test --release --offline --locked -p private-notes-core
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Sat Jan 02 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 1.1.0-1
+- Tables: a panel in the editor inserts a table, edits its rows and columns and aligns them
+- The window opens where it was closed, with the same size
+- Create New Note in the app icon menu; private-notes --new-note
+
 * Sat Jan 02 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 1.0.0-1
 - Quick notes: private-notes --quick opens a small window in a corner or the center
 - Drag attachments into the text or onto another note
