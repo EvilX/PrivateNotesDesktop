@@ -341,3 +341,39 @@ fn theme_and_zoom_are_in_the_menu() {
     assert_eq!((palette::zoom(), indent()), (100, before));
     window.close();
 }
+
+/// Порядок заметок из меню действует сразу, выбранная остаётся открытой.
+#[gtk::test]
+fn notes_are_ordered_from_the_menu() {
+    let mut f = start("Order", |store| {
+        let project = store.create_project("Дом").unwrap();
+        for title in ["б", "в", "а"] {
+            let id = store.create_note(project, None).unwrap();
+            store.save_note(id, title, "x\n").unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            if title == "б" {
+                store.pin_note(id, true).unwrap();
+            }
+        }
+    });
+    f.silent.take();
+    let window = f.application.windows()[0].clone();
+    let list = find::<gtk::ListView>(window.upcast_ref()).unwrap();
+    let titles = || {
+        let mut all = Vec::new();
+        labels(list.upcast_ref(), &mut all);
+        all.into_iter().filter(|l| ["а", "б", "в"].contains(&l.as_str())).collect::<String>()
+    };
+    assert_eq!(titles(), "бав");
+    let opened = f.window.editor().note();
+    let button = by_tip(window.upcast_ref(), "Sort Notes").unwrap();
+    button.activate_action("notes.order", Some(&"title".to_variant())).unwrap();
+    wait(Duration::from_millis(300), || false);
+    assert_eq!(titles(), "бав");
+    f.store.pin_note(opened.unwrap(), false).unwrap();
+    f.window.reload();
+    wait(Duration::from_millis(300), || false);
+    assert_eq!(titles(), "абв");
+    assert_eq!(f.window.editor().note(), opened);
+    window.close();
+}

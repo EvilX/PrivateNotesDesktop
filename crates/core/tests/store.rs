@@ -1,4 +1,4 @@
-use private_notes_core::store::{Category, Error, Id, NoteFilter, Store};
+use private_notes_core::store::{Category, Error, Id, NoteFilter, NoteOrder, Store};
 use std::os::unix::fs::PermissionsExt;
 
 fn open() -> (tempfile::TempDir, Store) {
@@ -227,12 +227,14 @@ fn categories_are_placed_by_hand() {
 fn old_database_gets_the_order() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    store.create_project("a").unwrap();
+    let a = store.create_project("a").unwrap();
+    let note = store.create_note(a, None).unwrap();
     drop(store);
     let db = rusqlite::Connection::open(dir.path().join("notes.db")).unwrap();
     db.execute_batch(
         "ALTER TABLE project DROP COLUMN sort; ALTER TABLE category DROP COLUMN sort;
-         PRAGMA user_version = 1;",
+         ALTER TABLE note DROP COLUMN pinned; ALTER TABLE note DROP COLUMN base_pinned;
+         ALTER TABLE note DROP COLUMN created_at; PRAGMA user_version = 1;",
     )
     .unwrap();
     drop(db);
@@ -240,4 +242,34 @@ fn old_database_gets_the_order() {
     let b = store.create_project("b").unwrap();
     store.place_project(b, 0).unwrap();
     assert_eq!(project_names(&store), ["b", "a"]);
+    let info = store.note(note).unwrap().unwrap().info;
+    assert!(!info.pinned && info.created_at == info.updated_at);
+}
+
+#[test]
+fn notes_are_ordered_and_pinned() {
+    let (_dir, store) = open();
+    let project = store.create_project("p").unwrap();
+    let mut ids = Vec::new();
+    for title in ["б", "А", "в"] {
+        let id = store.create_note(project, None).unwrap();
+        store.save_note(id, title, "").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        ids.push(id);
+    }
+    store.save_note(ids[0], "б", "новое").unwrap();
+    let titles = |order: NoteOrder| {
+        let mut notes = store.notes(project, NoteFilter::All).unwrap();
+        order.sort(&mut notes);
+        notes.into_iter().map(|n| n.title).collect::<String>()
+    };
+    assert_eq!(titles(NoteOrder::Updated), "бвА");
+    assert_eq!(titles(NoteOrder::Created), "вАб");
+    assert_eq!(titles(NoteOrder::Title), "Абв");
+    let before = store.note(ids[1]).unwrap().unwrap().info.updated_at;
+    store.pin_note(ids[2], true).unwrap();
+    store.pin_note(ids[1], true).unwrap();
+    assert_eq!(store.note(ids[1]).unwrap().unwrap().info.updated_at, before);
+    assert_eq!(titles(NoteOrder::Updated), "вАб");
+    assert_eq!(titles(NoteOrder::Title), "Авб");
 }

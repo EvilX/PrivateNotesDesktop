@@ -5,7 +5,7 @@ use crate::markdown::replace_target;
 use crate::remote::*;
 use crate::store::{Category, Project};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{Duration, SystemTime};
 
@@ -47,6 +47,16 @@ pub(crate) struct NoteToSend {
     pub version: u32,
     pub rev: i64,
     pub fields: NoteFields,
+    /// Отличия от того, что на сервере.
+    pub patch: NotePatch,
+}
+
+/// Что здесь известно о заметке с сервера.
+pub(crate) struct KnownNote {
+    pub version: u32,
+    pub deleted: bool,
+    pub pinned: bool,
+    pub created_at: String,
 }
 
 pub(crate) struct ImageToSend {
@@ -93,7 +103,7 @@ fn forget_note(tx: &Transaction, id: Id) -> Result<()> {
     tx.execute("UPDATE attachment SET server_id = NULL WHERE note = ?", [id])?;
     tx.execute(
         "UPDATE note SET server_id = NULL, version = 0, base_title = '', base_text = '',
-         base_category = NULL, text = ?2, dirty = 1, error = NULL WHERE id = ?1",
+         base_category = NULL, base_pinned = 0, text = ?2, dirty = 1, error = NULL WHERE id = ?1",
         params![id, text],
     )?;
     Ok(())
@@ -202,32 +212,44 @@ impl Store {
         let note = self
             .conn
             .query_row(
-                "SELECT n.server_id, n.version, n.rev, p.server_id, c.server_id, n.title, n.text
+                "SELECT n.server_id, n.version, n.rev, p.server_id, c.server_id, n.title, n.text,
+                   n.pinned, n.category IS NOT n.base_category, n.base_title, n.base_text,
+                   n.base_pinned
                  FROM note n JOIN project p ON p.id = n.project
                  LEFT JOIN category c ON c.id = n.category
                  WHERE n.id = ? AND n.dirty AND NOT n.deleted AND p.server_id IS NOT NULL
                    AND (n.category IS NULL OR c.server_id IS NOT NULL)",
                 [id],
                 |r| {
-                    Ok(NoteToSend {
-                        server_id: r.get(0)?,
-                        version: r.get(1)?,
-                        rev: r.get(2)?,
-                        fields: NoteFields {
-                            project: r.get(3)?,
-                            category: r.get(4)?,
-                            title: r.get(5)?,
-                            text: r.get(6)?,
-                        },
-                    })
+                    let fields = NoteFields {
+                        project: r.get(3)?,
+                        category: r.get(4)?,
+                        title: r.get(5)?,
+                        text: r.get(6)?,
+                        pinned: r.get(7)?,
+                    };
+                    let moved: bool = r.get(8)?;
+                    let (title, text, pinned): (String, String, bool) =
+                        (r.get(9)?, r.get(10)?, r.get(11)?);
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, fields, moved, title, text, pinned))
                 },
             )
             .optional()?;
-        let Some(mut note) = note else {
+        let Some((server_id, version, rev, mut fields, moved, title, text, pinned)) = note else {
             return Ok(None);
         };
-        note.fields.text = resolve_images(&self.conn, id, &note.fields.text)?;
-        Ok(Some(note))
+        fields.text = resolve_images(&self.conn, id, &fields.text)?;
+        let mut patch = NotePatch {
+            category: moved.then_some(fields.category),
+            title: (fields.title != title).then(|| fields.title.clone()),
+            text: (fields.text != text).then(|| fields.text.clone()),
+            pinned: (fields.pinned != pinned).then_some(fields.pinned),
+        };
+        if patch == NotePatch::default() {
+            // Правку вернули назад. Пустой запрос поменял бы дату.
+            patch.pinned = Some(fields.pinned);
+        }
+        Ok(Some(NoteToSend { server_id, version, rev, fields, patch }))
     }
 
     /// Картинки из текста заметки, которых ещё нет на сервере.
@@ -300,7 +322,8 @@ impl Store {
         };
         tx.execute(
             "UPDATE note SET server_id = ?2, version = ?3, base_title = ?4, base_text = ?5,
-             base_category = ?6, sort = ?7, error = NULL,
+             base_category = ?6, sort = ?7, base_pinned = ?10, error = NULL,
+             created_at = ifnull(nullif(?11, ''), created_at),
              text = iif(rev = ?9, ?5, text), updated_at = iif(rev = ?9, ?8, updated_at),
              dirty = (rev != ?9)
              WHERE id = ?1",
@@ -313,7 +336,9 @@ impl Store {
                 category,
                 sent.info.sort,
                 sent.info.updated_at,
-                rev
+                rev,
+                sent.info.pinned,
+                sent.info.created_at
             ],
         )?;
         Ok(tx.commit()?)
@@ -404,7 +429,7 @@ impl Store {
     pub(crate) fn undelete(&self, id: Id) -> Result<()> {
         self.conn.execute(
             "UPDATE note SET deleted = 0, dirty = 0, title = base_title, text = base_text,
-             category = (SELECT id FROM category WHERE id = base_category) WHERE id = ?",
+             pinned = base_pinned, category = (SELECT id FROM category WHERE id = base_category) WHERE id = ?",
             [id],
         )?;
         Ok(())
@@ -423,8 +448,9 @@ impl Store {
         let title: String = title.chars().take(keep).collect();
         let title = format!("{} {suffix}", title.trim_end());
         tx.execute(
-            "INSERT INTO note (id, project, category, title, text, sort, updated_at, dirty)
-             SELECT ?2, project, category, ?3, '', sort, strftime('%Y-%m-%dT%H:%M:%fZ'), 1
+            "INSERT INTO note (id, project, category, title, text, sort, created_at, updated_at, dirty)
+             SELECT ?2, project, category, ?3, '', sort, strftime('%Y-%m-%dT%H:%M:%fZ'),
+               strftime('%Y-%m-%dT%H:%M:%fZ'), 1
              FROM note WHERE id = ?1",
             params![from, id, title.trim_start()],
         )?;
@@ -488,10 +514,13 @@ impl Store {
             base_title: String,
             base_text: String,
             base_category: Option<Id>,
+            pinned: bool,
+            base_pinned: bool,
         }
         let local = tx
             .query_row(
-                "SELECT id, dirty, title, text, category, base_title, base_text, base_category
+                "SELECT id, dirty, title, text, category, base_title, base_text, base_category,
+                   pinned, base_pinned
                  FROM note WHERE server_id = ?",
                 [info.id],
                 |r| {
@@ -504,6 +533,8 @@ impl Store {
                         base_title: r.get(5)?,
                         base_text: r.get(6)?,
                         base_category: r.get(7)?,
+                        pinned: r.get(8)?,
+                        base_pinned: r.get(9)?,
                     })
                 },
             )
@@ -513,8 +544,9 @@ impl Store {
                 let id = Id::new_v4();
                 tx.execute(
                     "INSERT INTO note (id, server_id, project, category, title, text, sort,
-                       updated_at, version, base_title, base_text, base_category)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?6, ?4)",
+                       updated_at, version, base_title, base_text, base_category, pinned,
+                       base_pinned, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?6, ?4, ?10, ?10, ?11)",
                     params![
                         id,
                         info.id,
@@ -524,7 +556,9 @@ impl Store {
                         remote.text,
                         info.sort,
                         info.updated_at,
-                        info.version
+                        info.version,
+                        info.pinned,
+                        info.created_at
                     ],
                 )?;
                 id
@@ -551,11 +585,14 @@ impl Store {
                 };
                 let text = if keep_mine { &local.text } else { &remote.text };
                 let place = if moved { local.category } else { category };
-                let dirty = keep_mine || place != category;
+                let pin_changed = local.dirty && local.pinned != local.base_pinned;
+                let pinned = if pin_changed { local.pinned } else { info.pinned };
+                let dirty = keep_mine || place != category || pinned != info.pinned;
                 tx.execute(
                     "UPDATE note SET project = ?2, category = ?3, title = ?4, text = ?5, sort = ?6,
                      updated_at = ?7, version = ?8, base_title = ?9, base_text = ?10,
-                     base_category = ?11, dirty = ?12, rev = rev + 1, error = NULL
+                     base_category = ?11, dirty = ?12, pinned = ?13, base_pinned = ?14,
+                     created_at = ifnull(nullif(?15, ''), created_at), rev = rev + 1, error = NULL
                      WHERE id = ?1",
                     params![
                         local.id,
@@ -569,7 +606,10 @@ impl Store {
                         info.title,
                         remote.text,
                         category,
-                        dirty
+                        dirty,
+                        pinned,
+                        info.pinned,
+                        info.created_at
                     ],
                 )?;
                 local.id
@@ -680,12 +720,32 @@ impl Store {
         Ok(changed > 0)
     }
 
-    pub(crate) fn versions(&self) -> Result<Vec<(ServerId, u32, bool)>> {
+    pub(crate) fn known_notes(&self) -> Result<HashMap<ServerId, KnownNote>> {
         let mut query = self.conn.prepare_cached(
-            "SELECT server_id, version, deleted FROM note WHERE server_id NOTNULL",
+            "SELECT server_id, version, deleted, base_pinned, created_at FROM note
+             WHERE server_id NOTNULL",
         )?;
-        let list = query.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let list = query.query_map([], |r| {
+            let note = KnownNote {
+                version: r.get(1)?,
+                deleted: r.get(2)?,
+                pinned: r.get(3)?,
+                created_at: r.get(4)?,
+            };
+            Ok((r.get(0)?, note))
+        })?;
         Ok(list.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Закрепление и дата создания заметки той же версии. Базы прежних выпусков
+    /// приложения их не хранили.
+    pub(crate) fn apply_details(&self, info: &RNoteInfo) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE note SET pinned = iif(pinned = base_pinned, ?3, pinned), base_pinned = ?3,
+             created_at = ifnull(nullif(?4, ''), created_at)
+             WHERE server_id = ?1 AND version = ?2",
+            params![info.id, info.version, info.pinned, info.created_at],
+        )? > 0)
     }
 
     pub(crate) fn server_projects(&self) -> Result<Vec<ServerId>> {

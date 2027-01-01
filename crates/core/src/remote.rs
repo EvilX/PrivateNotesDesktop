@@ -37,7 +37,12 @@ pub struct RNoteInfo {
     pub category: Option<ServerId>,
     pub title: String,
     pub sort: i64,
+    /// Нет у серверов, которые ещё не умеют закреплять.
+    #[serde(default)]
+    pub pinned: bool,
     pub version: u32,
+    #[serde(default)]
+    pub created_at: String,
     pub updated_at: String,
 }
 
@@ -66,6 +71,17 @@ pub struct NoteFields {
     pub category: Option<ServerId>,
     pub title: String,
     pub text: String,
+    pub pinned: bool,
+}
+
+/// Только то, что изменилось: одно закрепление не меняет на сервере дату заметки.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NotePatch {
+    /// `Some(None)`: вынести из категории.
+    pub category: Option<Option<ServerId>>,
+    pub title: Option<String>,
+    pub text: Option<String>,
+    pub pinned: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,7 +124,7 @@ pub trait Remote {
     fn notes(&self) -> Result<Vec<RNoteInfo>>;
     fn note(&self, id: ServerId) -> Result<RNote>;
     fn create_note(&self, f: &NoteFields) -> Result<RNote>;
-    fn update_note(&self, id: ServerId, version: u32, f: &NoteFields) -> Result<RNote>;
+    fn update_note(&self, id: ServerId, version: u32, changes: &NotePatch) -> Result<RNote>;
     fn delete_note(&self, id: ServerId) -> Result<()>;
 
     fn upload(&self, note: ServerId, filename: &str, bytes: &[u8]) -> Result<RAttachment>;

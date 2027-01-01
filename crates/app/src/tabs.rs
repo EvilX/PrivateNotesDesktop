@@ -1,6 +1,6 @@
 //! Полоса вкладок проектов: если они не помещаются, её можно прокрутить.
 
-use crate::dragging::{self, Dragged, Zone, Zones};
+use crate::dragging::{self, Item, Zone, Zones};
 use crate::tr;
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -28,7 +28,6 @@ pub struct Tabs {
     update_queued: Cell<bool>,
     /// Проект, к которому полоса уже прокручена.
     revealed: Cell<Option<Id>>,
-    dragged: Dragged,
     listener: Box<dyn Fn(TabAction)>,
     this: Weak<Tabs>,
 }
@@ -86,7 +85,6 @@ impl Tabs {
             animation: RefCell::default(),
             update_queued: Cell::new(false),
             revealed: Cell::new(None),
-            dragged: Dragged::default(),
             listener: Box::new(listener),
             this: this.clone(),
         });
@@ -187,18 +185,18 @@ impl Tabs {
                     (tabs.listener)(TabAction::Menu(id, tab, at));
                 }
             });
-            dragging::source(&tab, &self.dragged, id);
+            dragging::source(&tab, move || Some(Item::Project(id)));
             let ids: Vec<Id> = projects.iter().map(|p| p.id).collect();
             let this = self.this.clone();
             dragging::target(
                 &tab,
                 true,
-                &self.dragged,
-                move |dragged, _| {
-                    let other = dragged != id;
+                move |item, _| {
+                    let other = matches!(item, Item::Project(dragged) if dragged != id);
                     Zones { before: other, inside: false, after: other }
                 },
-                move |dragged, zone| {
+                move |item, zone| {
+                    let Item::Project(dragged) = item else { return };
                     let place =
                         ids.iter().filter(|other| **other != dragged).position(|o| *o == id);
                     if let (Some(tabs), Some(place)) = (this.upgrade(), place) {

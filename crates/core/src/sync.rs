@@ -247,7 +247,7 @@ impl Cycle<'_> {
                 Some(server) => match self.push_images(id, server)? {
                     Ok(true) => continue, // в тексте новые адреса
                     Ok(false) => {
-                        self.split(|r| r.update_note(server, note.version, &note.fields))?
+                        self.split(|r| r.update_note(server, note.version, &note.patch))?
                     }
                     Err(refusal) => Err(refusal),
                 },
@@ -385,17 +385,20 @@ impl Cycle<'_> {
 
     fn pull_notes(&self) -> Result<()> {
         let notes = self.require(|r| r.notes())?;
-        let local: HashMap<ServerId, (u32, bool)> = self
-            .store
-            .versions()?
-            .into_iter()
-            .map(|(id, version, deleted)| (id, (version, deleted)))
-            .collect();
+        let local = self.store.known_notes()?;
         for info in &notes {
             let fresh = match local.get(&info.id) {
                 None => true,
-                Some((_, true)) => false, // решит отправка удалений
-                Some((version, false)) => info.version > *version,
+                Some(known) if known.deleted => false, // решит отправка удалений
+                Some(known) => {
+                    let same_date =
+                        info.created_at.is_empty() || info.created_at == known.created_at;
+                    if info.version == known.version && (info.pinned != known.pinned || !same_date)
+                    {
+                        self.changed(self.store.apply_details(info)?);
+                    }
+                    info.version > known.version
+                }
             };
             if fresh {
                 match self.split(|r| r.note(info.id))? {

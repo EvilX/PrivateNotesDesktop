@@ -17,11 +17,18 @@ pub type Id = uuid::Uuid;
 pub const MAX_CATEGORY_DEPTH: usize = 3;
 pub const DEFAULT_COLOR: &str = "#607D8B";
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// Из версии 1 в 2. Порядок придёт с первой же синхронизацией.
 const ADD_SORT: &str = "
 ALTER TABLE project ADD COLUMN sort INTEGER;
 ALTER TABLE category ADD COLUMN sort INTEGER;
+";
+/// Из версии 2 в 3. Закрепление и точная дата создания придут с синхронизацией.
+const ADD_PINNED: &str = "
+ALTER TABLE note ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE note ADD COLUMN base_pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE note ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
+UPDATE note SET created_at = updated_at;
 ";
 const SCHEMA: &str = "
 CREATE TABLE project (
@@ -62,12 +69,15 @@ CREATE TABLE note (
     title TEXT NOT NULL DEFAULT '',
     text TEXT NOT NULL DEFAULT '',
     sort INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     -- Последнее известное состояние на сервере.
     version INTEGER NOT NULL DEFAULT 0,
     base_title TEXT NOT NULL DEFAULT '',
     base_text TEXT NOT NULL DEFAULT '',
     base_category BLOB,
+    base_pinned INTEGER NOT NULL DEFAULT 0,
     dirty INTEGER NOT NULL DEFAULT 0,
     rev INTEGER NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
@@ -157,6 +167,8 @@ pub struct NoteInfo {
     pub project: Id,
     pub category: Option<Id>,
     pub title: String,
+    pub pinned: bool,
+    pub created_at: String,
     pub updated_at: String,
     pub unsent: bool,
     pub error: Option<String>,
@@ -185,6 +197,31 @@ pub enum NoteFilter {
     Category(Id),
 }
 
+/// Порядок списка заметок. Закреплённые всегда первые.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoteOrder {
+    /// Недавно изменённые сверху.
+    #[default]
+    Updated,
+    Created,
+    Title,
+}
+
+impl NoteOrder {
+    pub fn sort(self, notes: &mut [NoteInfo]) {
+        match self {
+            NoteOrder::Title => notes.sort_by_cached_key(|n| (!n.pinned, sort_key(&n.title), n.id)),
+            _ => notes.sort_by(|a, b| {
+                let dates = match self {
+                    NoteOrder::Created => b.created_at.cmp(&a.created_at),
+                    _ => b.updated_at.cmp(&a.updated_at),
+                };
+                b.pinned.cmp(&a.pinned).then(dates).then(a.id.cmp(&b.id))
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pending {
     /// Всего неотправленных изменений, включая отклонённые.
@@ -198,7 +235,8 @@ pub struct Store {
     files: PathBuf,
 }
 
-const NOTE_INFO: &str = "id, project, category, title, updated_at, dirty, error";
+const NOTE_INFO: &str =
+    "id, project, category, title, pinned, created_at, updated_at, dirty, error";
 
 fn note_info(row: &Row) -> rusqlite::Result<NoteInfo> {
     Ok(NoteInfo {
@@ -206,9 +244,11 @@ fn note_info(row: &Row) -> rusqlite::Result<NoteInfo> {
         project: row.get(1)?,
         category: row.get(2)?,
         title: row.get(3)?,
-        updated_at: row.get(4)?,
-        unsent: row.get(5)?,
-        error: row.get(6)?,
+        pinned: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        unsent: row.get(7)?,
+        error: row.get(8)?,
     })
 }
 
@@ -332,7 +372,14 @@ impl Store {
             return Err(Error::NewerSchema);
         }
         if version < SCHEMA_VERSION {
-            tx.execute_batch(if version == 0 { SCHEMA } else { ADD_SORT })?;
+            let steps = match version {
+                0 => &[SCHEMA][..],
+                1 => &[ADD_SORT, ADD_PINNED],
+                _ => &[ADD_PINNED],
+            };
+            for step in steps {
+                tx.execute_batch(step)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -478,6 +525,7 @@ impl Store {
         Ok(tx.commit()?)
     }
 
+    /// Недавно изменённые сверху, перед ними закреплённые.
     pub fn notes(&self, project: Id, filter: NoteFilter) -> Result<Vec<NoteInfo>> {
         let (condition, category) = match filter {
             NoteFilter::All => ("?2 IS NULL", None),
@@ -485,11 +533,12 @@ impl Store {
             NoteFilter::Category(id) => ("category IS ?2", Some(id)),
         };
         let mut query = self.conn.prepare_cached(&format!(
-            "SELECT {NOTE_INFO} FROM note WHERE project = ?1 AND NOT deleted AND {condition}
-             ORDER BY sort, updated_at DESC, id"
+            "SELECT {NOTE_INFO} FROM note WHERE project = ?1 AND NOT deleted AND {condition}"
         ))?;
         let list = query.query_map(params![project, category], note_info)?;
-        Ok(list.collect::<rusqlite::Result<_>>()?)
+        let mut list = list.collect::<rusqlite::Result<Vec<_>>>()?;
+        NoteOrder::default().sort(&mut list);
+        Ok(list)
     }
 
     pub fn note(&self, id: Id) -> Result<Option<Note>> {
@@ -497,15 +546,15 @@ impl Store {
             "SELECT {NOTE_INFO}, text FROM note WHERE id = ? AND NOT deleted"
         ))?;
         Ok(query
-            .query_row([id], |r| Ok(Note { info: note_info(r)?, text: r.get(7)? }))
+            .query_row([id], |r| Ok(Note { info: note_info(r)?, text: r.get(9)? }))
             .optional()?)
     }
 
     pub fn create_note(&self, project: Id, category: Option<Id>) -> Result<Id> {
         let id = Id::new_v4();
         self.conn.execute(
-            "INSERT INTO note (id, project, category, updated_at, dirty)
-             VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ'), 1)",
+            "INSERT INTO note (id, project, category, created_at, updated_at, dirty)
+             VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ'), strftime('%Y-%m-%dT%H:%M:%fZ'), 1)",
             params![id, project, category],
         )?;
         Ok(id)
@@ -605,6 +654,15 @@ impl Store {
             "UPDATE note SET category = ?2, dirty = 1, rev = rev + 1, error = NULL
              WHERE id = ?1 AND NOT deleted",
             params![id, category],
+        )?)
+    }
+
+    /// Дата изменения остаётся прежней: закрепление не правка.
+    pub fn pin_note(&self, id: Id, pinned: bool) -> Result<()> {
+        changed(self.conn.execute(
+            "UPDATE note SET pinned = ?2, dirty = 1, rev = rev + 1, error = NULL
+             WHERE id = ?1 AND NOT deleted",
+            params![id, pinned],
         )?)
     }
 

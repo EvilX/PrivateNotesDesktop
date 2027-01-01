@@ -1,7 +1,7 @@
 //! Дерево категорий проекта.
 
 use crate::dialogs::{MenuItem, on_context_menu, popup_menu};
-use crate::dragging::{self, Dragged, Zone, Zones};
+use crate::dragging::{self, Item, Zone, Zones};
 use crate::tr;
 use gtk::prelude::*;
 use private_notes_core::store::{Category, Id, MAX_CATEGORY_DEPTH, NoteFilter, check_place};
@@ -19,6 +19,8 @@ pub enum CategoryAction {
     /// неё самой. Без места — последней.
     Place(Id, Option<Id>, Option<usize>),
     Delete(Id),
+    /// Переложить заметку.
+    PutNote(Id, Option<Id>),
 }
 
 pub struct Categories {
@@ -30,7 +32,6 @@ pub struct Categories {
     selected: Cell<NoteFilter>,
     collapsed: RefCell<HashSet<Id>>,
     updating: Cell<bool>,
-    dragged: Dragged,
     listener: Box<dyn Fn(CategoryAction)>,
     this: Weak<Categories>,
 }
@@ -63,6 +64,11 @@ pub fn column_header(title: &str, tip: &str, add: impl Fn() + 'static) -> gtk::B
     header
 }
 
+/// Заметка из другого места.
+fn takes_note(item: Item, category: Option<Id>) -> bool {
+    matches!(item, Item::Note(_, from) if from != category)
+}
+
 impl Categories {
     pub fn new(listener: impl Fn(CategoryAction) + 'static) -> Rc<Self> {
         let list = gtk::ListBox::builder().css_classes(["navigation-sidebar"]).build();
@@ -75,7 +81,6 @@ impl Categories {
             selected: Cell::new(NoteFilter::All),
             collapsed: RefCell::default(),
             updating: Cell::new(false),
-            dragged: Dragged::default(),
             listener: Box::new(listener),
             this: this.clone(),
         });
@@ -101,15 +106,16 @@ impl Categories {
         dragging::target(
             &tree.list,
             false,
-            &tree.dragged,
-            move |id, y| {
-                let Some(tree) = this.upgrade() else { return Zones::default() };
+            move |item, y| {
+                let (Some(tree), Item::Category(id)) = (this.upgrade(), item) else {
+                    return Zones::default();
+                };
                 let last = tree.siblings(None).last() == Some(&id);
                 let empty = tree.list.row_at_y(y as i32).is_none();
                 Zones { inside: empty && !last, ..Zones::default() }
             },
-            move |id, _| {
-                if let Some(tree) = action.upgrade() {
+            move |item, _| {
+                if let (Some(tree), Item::Category(id)) = (action.upgrade(), item) {
                     (tree.listener)(CategoryAction::Place(id, None, None));
                 }
             },
@@ -221,20 +227,35 @@ impl Categories {
                 .build(),
         );
         let row = gtk::ListBoxRow::builder().child(&content).build();
+        if filter == NoteFilter::Uncategorized {
+            let action = self.this.clone();
+            dragging::target(
+                &row,
+                false,
+                |item, _| Zones { inside: takes_note(item, None), ..Zones::default() },
+                move |item, _| {
+                    if let (Some(tree), Item::Note(note, _)) = (action.upgrade(), item) {
+                        (tree.listener)(CategoryAction::PutNote(note, None));
+                    }
+                },
+            );
+        }
         if let NoteFilter::Category(id) = filter {
-            dragging::source(&row, &self.dragged, id);
+            dragging::source(&row, move || Some(Item::Category(id)));
             let (this, action) = (self.this.clone(), self.this.clone());
             dragging::target(
                 &row,
                 false,
-                &self.dragged,
-                move |dragged, _| {
-                    this.upgrade().map_or(Zones::default(), |tree| tree.zones(dragged, id))
+                move |item, _| match (this.upgrade(), item) {
+                    (Some(tree), Item::Category(dragged)) => tree.zones(dragged, id),
+                    _ => Zones { inside: takes_note(item, Some(id)), ..Zones::default() },
                 },
-                move |dragged, zone| {
-                    if let Some(tree) = action.upgrade() {
-                        tree.dropped(dragged, zone, id);
+                move |item, zone| match (action.upgrade(), item) {
+                    (Some(tree), Item::Category(dragged)) => tree.dropped(dragged, zone, id),
+                    (Some(tree), Item::Note(note, _)) => {
+                        (tree.listener)(CategoryAction::PutNote(note, Some(id)));
                     }
+                    _ => {}
                 },
             );
             let this = self.this.clone();

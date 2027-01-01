@@ -548,7 +548,9 @@ impl Window {
 
         let typing = self.editor.note().is_some() && self.editor.has_focus();
         self.editor.refresh();
-        let Some(notes) = self.check(self.store.notes(project, self.filter.get())) else { return };
+        let notes = self.store.notes(project, self.filter.get());
+        let Some(mut notes) = self.check(notes) else { return };
+        self.notes.order().sort(&mut notes);
         let new: Vec<Id> = notes.iter().map(|n| n.id).collect();
         let current = self.editor.note();
         let selected = restore_selection(&self.notes.ids(), current, &new).or(new.first().copied());
@@ -703,6 +705,11 @@ impl Window {
                 }
                 self.local_change();
             }
+            CategoryAction::PutNote(id, category) => {
+                self.editor.flush();
+                self.check(self.store.move_note(id, category));
+                self.local_change();
+            }
             CategoryAction::Move(id) => {
                 let Some(categories) = self.check(self.store.categories(project)) else { return };
                 let place = self.later(move |w, parent: &Option<Id>| {
@@ -760,6 +767,13 @@ impl Window {
                     self.local_change();
                 }
             }
+            NoteAction::Pin(id, pinned) => {
+                self.editor.flush();
+                self.check(self.store.pin_note(id, pinned));
+                self.local_change();
+            }
+            NoteAction::Reorder => self.reload(),
+            NoteAction::SettingsNotSaved(e) => self.view_not_saved(&e),
             NoteAction::Move(id) => {
                 let (Some(categories), Some(Some(note))) =
                     (self.check(self.store.categories(project)), self.check(self.store.note(id)))

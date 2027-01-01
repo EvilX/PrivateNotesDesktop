@@ -1,5 +1,5 @@
 use private_notes_core::http::*;
-use private_notes_core::remote::{NoteFields, Remote, RemoteError};
+use private_notes_core::remote::{NotePatch, Remote, RemoteError};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -318,12 +318,7 @@ fn errors_map() {
             all.extend(headers.clone());
             Reply(status, body.to_string(), all)
         });
-        let fields = NoteFields {
-            project: A.parse().unwrap(),
-            category: None,
-            title: String::new(),
-            text: String::new(),
-        };
+        let fields = NotePatch { text: Some(String::new()), ..NotePatch::default() };
         remote(&site).0.update_note(A.parse().unwrap(), 1, &fields).unwrap_err()
     };
     let body = |code: &str| json!({"code": code, "detail": "d", "fields": {}});
@@ -383,4 +378,18 @@ fn download_sends_no_token() {
 fn debug_hides_tokens() {
     let tokens = Tokens { access: "secret-a".into(), refresh: "secret-r".into() };
     assert!(!format!("{tokens:?}").contains("secret"));
+}
+
+/// Закрепление уходит одно: с другими полями сервер сменил бы дату заметки.
+#[test]
+fn note_patch_has_only_changes() {
+    let site = site(|_, _| reply(404, json!({"code": "not_found", "detail": "", "fields": {}})));
+    let (remote, _) = remote(&site);
+    let id = A.parse().unwrap();
+    let _ = remote.update_note(id, 3, &NotePatch { pinned: Some(true), ..NotePatch::default() });
+    let _ = remote.update_note(id, 4, &NotePatch { category: Some(None), ..NotePatch::default() });
+    let calls = site.calls.lock().unwrap();
+    let body = |i: usize| serde_json::from_slice::<Value>(&calls[i].body).unwrap();
+    assert_eq!(body(0), json!({"version": 3, "pinned": true}));
+    assert_eq!(body(1), json!({"version": 4, "category": null}));
 }

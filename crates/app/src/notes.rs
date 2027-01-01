@@ -2,19 +2,29 @@
 
 use crate::categories::column_header;
 use crate::dialogs::{MenuItem, on_context_menu, popup_menu};
-use crate::tr;
+use crate::dragging::{self, Item};
+use crate::{config, tr};
 use gtk::prelude::*;
 use gtk::{gio, glib};
-use private_notes_core::store::{Id, NoteInfo};
+use private_notes_core::store::{Id, NoteInfo, NoteOrder};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 pub enum NoteAction {
     Select(Id),
     New,
+    Pin(Id, bool),
     Move(Id),
     Delete(Id),
+    /// Выбран другой порядок.
+    Reorder,
+    SettingsNotSaved(glib::Error),
 }
+
+/// Порядок общий для всех проектов и хранится на этом компьютере.
+const KEY: &str = "notes-order";
+const ORDERS: [(&str, NoteOrder); 3] =
+    [("updated", NoteOrder::Updated), ("created", NoteOrder::Created), ("title", NoteOrder::Title)];
 
 pub struct Notes {
     root: gtk::Box,
@@ -22,6 +32,7 @@ pub struct Notes {
     model: gio::ListStore,
     selection: gtk::SingleSelection,
     items: RefCell<Vec<NoteInfo>>,
+    order: Cell<NoteOrder>,
     updating: Cell<bool>,
     listener: Box<dyn Fn(NoteAction)>,
     this: Weak<Notes>,
@@ -60,18 +71,21 @@ impl Notes {
             .autoselect(false)
             .can_unselect(true)
             .build();
+        let saved = config::get(KEY);
+        let saved = ORDERS.iter().find(|(name, _)| Some(*name) == saved.as_deref());
         let notes = Rc::new_cyclic(|this: &Weak<Notes>| Notes {
             root: gtk::Box::new(gtk::Orientation::Vertical, 0),
             stack: gtk::Stack::new(),
             model,
             selection,
             items: RefCell::default(),
+            order: Cell::new(saved.map_or(NoteOrder::default(), |(_, order)| *order)),
             updating: Cell::new(false),
             listener: Box::new(listener),
             this: this.clone(),
         });
         let this = notes.this.clone();
-        notes.root.append(&column_header(
+        let header = column_header(
             tr!("Notes", "Заметки"),
             tr!("New Note (Ctrl+N)", "Новая заметка (Ctrl+N)"),
             move || {
@@ -79,7 +93,9 @@ impl Notes {
                     (notes.listener)(NoteAction::New);
                 }
             },
-        ));
+        );
+        header.insert_child_after(&notes.order_button(), header.first_child().as_ref());
+        notes.root.append(&header);
 
         let factory = gtk::SignalListItemFactory::new();
         let this = notes.this.clone();
@@ -93,6 +109,12 @@ impl Notes {
                 .icon_name("dialog-warning-symbolic")
                 .css_classes(["error"])
                 .build();
+            let pin = gtk::Image::builder()
+                .icon_name("view-pin-symbolic")
+                .pixel_size(14)
+                .css_classes(["dim-label"])
+                .tooltip_text(tr!("Pinned", "Закреплена"))
+                .build();
             let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
             text.set_hexpand(true);
             text.append(&title);
@@ -101,8 +123,16 @@ impl Notes {
             row.set_margin_top(4);
             row.set_margin_bottom(4);
             row.append(&text);
+            row.append(&pin);
             row.append(&error);
             item.set_child(Some(&row));
+            let dragged = item.downgrade();
+            dragging::source(&row, move || {
+                let info = dragged.upgrade().and_then(|i| i.item());
+                let info = info.and_downcast::<glib::BoxedAnyObject>()?;
+                let info = info.borrow::<NoteInfo>();
+                Some(Item::Note(info.id, info.category))
+            });
             let (this, item) = (this.clone(), item.downgrade());
             let weak = row.downgrade();
             on_context_menu(&row, move |at| {
@@ -115,7 +145,8 @@ impl Notes {
                 }
             });
         });
-        factory.connect_bind(|_, item| {
+        let this = notes.this.clone();
+        factory.connect_bind(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
             let object = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
             let info = object.borrow::<NoteInfo>();
@@ -130,7 +161,9 @@ impl Notes {
             } else {
                 &info.title
             });
-            date.set_label(&date_text(&info.updated_at));
+            let created = this.upgrade().is_some_and(|n| n.order.get() == NoteOrder::Created);
+            date.set_label(&date_text(if created { &info.created_at } else { &info.updated_at }));
+            text.next_sibling().unwrap().set_visible(info.pinned);
             error.set_visible(info.error.is_some());
             error.set_tooltip_text(info.error.as_deref());
         });
@@ -202,10 +235,68 @@ impl Notes {
                 }),
             )
         };
+        let pinned = self.items.borrow().iter().any(|n| n.id == id && n.pinned);
         vec![
+            if pinned {
+                item(tr!("Unpin", "Открепить"), |id| NoteAction::Pin(id, false))
+            } else {
+                item(tr!("Pin", "Закрепить"), |id| NoteAction::Pin(id, true))
+            },
             item(tr!("Move to…", "Переместить в…"), NoteAction::Move),
             item(tr!("Delete…", "Удалить…"), NoteAction::Delete),
         ]
+    }
+
+    pub fn order(&self) -> NoteOrder {
+        self.order.get()
+    }
+
+    fn order_button(&self) -> gtk::MenuButton {
+        let name = |order| ORDERS.iter().find(|(_, o)| *o == order).map_or("", |(name, _)| name);
+        let action = gio::SimpleAction::new_stateful(
+            "order",
+            Some(glib::VariantTy::STRING),
+            &name(self.order.get()).to_variant(),
+        );
+        let this = self.this.clone();
+        action.connect_activate(move |action, value| {
+            let chosen = value.and_then(|v| v.str());
+            let chosen = ORDERS.iter().find(|(name, _)| Some(*name) == chosen);
+            let (Some(notes), Some((name, order))) = (this.upgrade(), chosen) else { return };
+            action.set_state(&name.to_variant());
+            if notes.order.replace(*order) == *order {
+                return;
+            }
+            if let Err(e) = config::set(KEY, name) {
+                (notes.listener)(NoteAction::SettingsNotSaved(e));
+            }
+            // Даты в строках меняются, даже если порядок остался прежним.
+            notes.updating.set(true);
+            notes.items.borrow_mut().clear();
+            notes.model.remove_all();
+            notes.updating.set(false);
+            (notes.listener)(NoteAction::Reorder);
+        });
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&action);
+        let menu = gio::Menu::new();
+        for (name, label) in [
+            ("updated", tr!("By Date Changed", "По дате изменения")),
+            ("created", tr!("By Date Created", "По дате создания")),
+            ("title", tr!("By Title", "По названию")),
+        ] {
+            menu.append(Some(label), Some(&format!("notes.order::{name}")));
+        }
+        let tip = tr!("Sort Notes", "Порядок заметок");
+        let button = gtk::MenuButton::builder()
+            .icon_name("view-sort-descending-symbolic")
+            .menu_model(&menu)
+            .tooltip_text(tip)
+            .css_classes(["flat"])
+            .build();
+        button.update_property(&[gtk::accessible::Property::Label(tip)]);
+        button.insert_action_group("notes", Some(&actions));
+        button
     }
 
     /// Выделяет заметку, не сообщая об этом как о выборе.

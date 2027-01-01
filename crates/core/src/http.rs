@@ -449,7 +449,8 @@ fn category_json(parent: Option<ServerId>, c: &Category) -> Value {
 }
 
 fn note_json(f: &NoteFields) -> Value {
-    json!({"project": f.project, "category": f.category, "title": f.title, "text": f.text})
+    json!({"project": f.project, "category": f.category, "title": f.title, "text": f.text,
+        "pinned": f.pinned})
 }
 
 impl Remote for HttpRemote {
@@ -534,10 +535,21 @@ impl Remote for HttpRemote {
         &self,
         id: ServerId,
         version: u32,
-        f: &NoteFields,
+        changes: &NotePatch,
     ) -> Result<RNote, RemoteError> {
-        let mut body = note_json(f);
-        body["version"] = version.into();
+        let mut body = json!({"version": version});
+        if let Some(category) = changes.category {
+            body["category"] = json!(category);
+        }
+        if let Some(title) = &changes.title {
+            body["title"] = json!(title);
+        }
+        if let Some(text) = &changes.text {
+            body["text"] = json!(text);
+        }
+        if let Some(pinned) = changes.pinned {
+            body["pinned"] = json!(pinned);
+        }
         self.json("PATCH", &format!("/notes/{id}"), body)
     }
 

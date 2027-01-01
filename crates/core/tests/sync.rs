@@ -618,3 +618,58 @@ fn opposite_moves_keep_both_categories() {
     assert_eq!(names, ["/a", "a/b"]);
     assert_eq!(device.store.pending().unwrap().count, 0);
 }
+
+fn only_note(device: &Device) -> private_notes_core::store::NoteInfo {
+    device.store.notes(device.project(), NoteFilter::All).unwrap().remove(0)
+}
+
+#[test]
+fn pin_is_shared_and_keeps_the_date() {
+    let remote = FakeRemote::new();
+    let project = remote.add_project("p");
+    remote.add_note(project, None, "t", "x");
+    let (here, there) = (Device::new(), Device::new());
+    here.sync(&remote);
+    there.sync(&remote);
+    let before = remote.all_notes()[0].info.clone();
+    here.store.pin_note(only_note(&here).id, true).unwrap();
+    here.sync(&remote);
+    let after = remote.all_notes()[0].info.clone();
+    assert!(after.pinned && after.updated_at == before.updated_at);
+    there.sync(&remote);
+    assert!(only_note(&there).pinned);
+    assert_eq!(here.store.pending().unwrap().count, 0);
+}
+
+/// Здесь закрепили, там изменили текст: остаётся и то и другое, копии нет.
+#[test]
+fn pin_merges_with_a_foreign_edit() {
+    let remote = FakeRemote::new();
+    let project = remote.add_project("p");
+    let note = remote.add_note(project, None, "t", "x");
+    let device = Device::new();
+    device.sync(&remote);
+    device.store.pin_note(only_note(&device).id, true).unwrap();
+    remote.edit_note(note, "t", "новый");
+    device.sync(&remote);
+    assert_eq!(device.notes(), [pair("t", "новый")]);
+    assert!(only_note(&device).pinned);
+    let on_server = remote.note(note).unwrap();
+    assert!(on_server.info.pinned && on_server.text == "новый");
+}
+
+/// Заметку закрепили до обновления приложения: версия та же, признака здесь нет.
+#[test]
+fn old_pin_arrives_without_a_new_version() {
+    let remote = FakeRemote::new();
+    let project = remote.add_project("p");
+    let note = remote.add_note(project, None, "t", "x");
+    let device = Device::new();
+    device.sync(&remote);
+    remote.pin_note(note, true);
+    device.sync(&remote);
+    assert!(only_note(&device).pinned && !only_note(&device).unsent);
+    device.store.pin_note(only_note(&device).id, false).unwrap();
+    device.sync(&remote);
+    assert!(!remote.note(note).unwrap().info.pinned);
+}

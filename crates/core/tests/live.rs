@@ -155,6 +155,16 @@ fn two_devices_agree() {
     a.sync();
     assert_eq!(a.contents()["Плита"], (None, "новый текст\n".into()));
 
+    // Закрепление не меняет дату.
+    let info = |d: &Device| d.store.note(d.find("Плита")).unwrap().unwrap().info;
+    let before = info(&a).updated_at;
+    a.store.pin_note(note, true).unwrap();
+    a.sync();
+    b.sync();
+    assert!(info(&b).pinned);
+    assert_eq!((info(&a).updated_at, info(&b).updated_at), (before.clone(), before));
+    assert_eq!(info(&a).created_at, info(&b).created_at);
+
     // Конфликт: обе версии остаются на обоих устройствах.
     a.store.save_note(note, "Плита", "с первого\n").unwrap();
     b.store.save_note(on_b, "Плита", "со второго\n").unwrap();

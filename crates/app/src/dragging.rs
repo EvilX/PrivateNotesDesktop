@@ -1,4 +1,4 @@
-//! Перетаскивание вкладок и категорий.
+//! Перетаскивание вкладок, категорий и заметок.
 
 use gtk::prelude::*;
 use gtk::{gdk, glib, graphene};
@@ -49,39 +49,45 @@ impl Zones {
     }
 }
 
-/// Что сейчас тянут. У вкладок и у категорий оно своё, поэтому друг в друга они не попадут.
-pub type Dragged = Rc<Cell<Option<Id>>>;
+/// Что тянут.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item {
+    Project(Id),
+    Category(Id),
+    /// Заметка и категория, в которой она лежит.
+    Note(Id, Option<Id>),
+}
 
-pub fn source(widget: &impl IsA<gtk::Widget>, dragged: &Dragged, id: Id) {
+thread_local! {
+    static DRAGGED: Cell<Option<Item>> = const { Cell::new(None) };
+}
+
+/// `item` спрашивают в начале перетаскивания: строка списка показывает разные заметки.
+pub fn source(widget: &impl IsA<gtk::Widget>, item: impl Fn() -> Option<Item> + 'static) {
     // Раньше кнопки: иначе нажатие досталось бы ей. Щелчок без движения остаётся щелчком.
     let source = gtk::DragSource::builder()
         .actions(gdk::DragAction::MOVE)
         .propagation_phase(gtk::PropagationPhase::Capture)
         .build();
     source.connect_prepare(move |_, _, _| {
+        let item = item()?;
+        DRAGGED.set(Some(item));
         // Свой тип, чтобы не вставиться в текст заметки.
-        let value = glib::BoxedAnyObject::new(id).to_value();
+        let value = glib::BoxedAnyObject::new(item).to_value();
         Some(gdk::ContentProvider::for_value(&value))
     });
-    source.connect_drag_begin({
-        let dragged = dragged.clone();
-        move |source, _| {
-            dragged.set(Some(id));
-            if let Some(widget) = source.widget() {
-                // Ниже и правее указателя, чтобы не закрывать место для броска.
-                source.set_icon(ghost(&widget).as_ref(), -12, -12);
-                // На своём месте бледнеет: видно, что именно переносят.
-                widget.set_opacity(0.4);
-            }
+    source.connect_drag_begin(|source, _| {
+        if let Some(widget) = source.widget() {
+            // Ниже и правее указателя, чтобы не закрывать место для броска.
+            source.set_icon(ghost(&widget).as_ref(), -12, -12);
+            // На своём месте бледнеет: видно, что именно переносят.
+            widget.set_opacity(0.4);
         }
     });
-    source.connect_drag_end({
-        let dragged = dragged.clone();
-        move |source, _, _| {
-            dragged.set(None);
-            if let Some(widget) = source.widget() {
-                widget.set_opacity(1.0);
-            }
+    source.connect_drag_end(|source, _, _| {
+        DRAGGED.set(None);
+        if let Some(widget) = source.widget() {
+            widget.set_opacity(1.0);
         }
     });
     widget.add_controller(source);
@@ -104,16 +110,14 @@ fn ghost(widget: &gtk::Widget) -> Option<gdk::Paintable> {
 pub fn target(
     widget: &impl IsA<gtk::Widget>,
     horizontal: bool,
-    dragged: &Dragged,
-    zones: impl Fn(Id, f64) -> Zones + 'static,
-    dropped: impl Fn(Id, Zone) + 'static,
+    zones: impl Fn(Item, f64) -> Zones + 'static,
+    dropped: impl Fn(Item, Zone) + 'static,
 ) {
     let target = gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
-    let dragged = dragged.clone();
     let locate = Rc::new(move |target: &gtk::DropTarget, x: f64, y: f64| {
-        let (widget, id) = (target.widget()?, dragged.get()?);
+        let (widget, item) = (target.widget()?, DRAGGED.get()?);
         let (at, size) = if horizontal { (x, widget.width()) } else { (y, widget.height()) };
-        Some((id, zones(id, at).pick(at / size.max(1) as f64)?))
+        Some((item, zones(item, at).pick(at / size.max(1) as f64)?))
     });
     let mark = move |target: &gtk::DropTarget, zone: Option<Zone>| {
         let Some(widget) = target.widget() else { return };
@@ -138,8 +142,8 @@ pub fn target(
     target.connect_leave(move |target| mark(target, None));
     target.connect_drop(move |target, _, x, y| {
         mark(target, None);
-        let Some((id, zone)) = locate(target, x, y) else { return false };
-        dropped(id, zone);
+        let Some((item, zone)) = locate(target, x, y) else { return false };
+        dropped(item, zone);
         true
     });
     widget.add_controller(target);

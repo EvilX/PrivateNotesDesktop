@@ -154,7 +154,9 @@ impl FakeRemote {
                 category,
                 title: title.into(),
                 sort: 0,
+                pinned: false,
                 version: 1,
+                created_at: updated_at.clone(),
                 updated_at,
             },
             text: text.into(),
@@ -172,6 +174,12 @@ impl FakeRemote {
         note.text = text.into();
         note.info.version += 1;
         note.info.updated_at = now;
+    }
+
+    /// Закрепление, которое не увеличило версию: так выглядит база до обновления.
+    pub fn pin_note(&self, id: ServerId, pinned: bool) {
+        let mut state = self.0.lock().unwrap();
+        state.notes.iter_mut().find(|n| n.info.id == id).unwrap().info.pinned = pinned;
     }
 
     /// Перестановка с другого устройства.
@@ -356,6 +364,7 @@ impl Remote for FakeRemote {
         self.call("create_note")?;
         self.0.lock().unwrap().check(f)?;
         let id = self.add_note(f.project, f.category, f.title.trim(), &f.text);
+        self.pin_note(id, f.pinned);
         Ok(self.all_notes().into_iter().find(|n| n.info.id == id).unwrap())
     }
 
@@ -363,25 +372,33 @@ impl Remote for FakeRemote {
         &self,
         id: ServerId,
         version: u32,
-        f: &NoteFields,
+        changes: &NotePatch,
     ) -> Result<RNote, RemoteError> {
         self.call("update_note")?;
         let mut state = self.0.lock().unwrap();
-        if !state.notes.iter().any(|n| n.info.id == id) {
-            return Err(RemoteError::NotFound);
-        }
-        state.check(f)?;
+        let old = state.notes.iter().find(|n| n.info.id == id).ok_or(RemoteError::NotFound)?;
+        let fields = NoteFields {
+            project: old.info.project,
+            category: changes.category.unwrap_or(old.info.category),
+            title: changes.title.as_deref().unwrap_or(&old.info.title).trim().into(),
+            text: changes.text.as_ref().unwrap_or(&old.text).clone(),
+            pinned: changes.pinned.unwrap_or(old.info.pinned),
+        };
+        state.check(&fields)?;
         let now = state.now();
         let note = state.notes.iter_mut().find(|n| n.info.id == id).unwrap();
         if note.info.version != version {
             return Err(RemoteError::VersionConflict);
         }
         note.info.version += 1;
-        note.info.updated_at = now;
-        note.info.project = f.project;
-        note.info.category = f.category;
-        note.info.title = f.title.trim().into();
-        note.text = f.text.clone();
+        // Закрепление не правка, дата остаётся.
+        if *changes != (NotePatch { pinned: changes.pinned, ..NotePatch::default() }) {
+            note.info.updated_at = now;
+        }
+        note.info.category = fields.category;
+        note.info.title = fields.title;
+        note.info.pinned = fields.pinned;
+        note.text = fields.text;
         Ok(note.clone())
     }
 
