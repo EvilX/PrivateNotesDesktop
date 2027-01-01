@@ -906,6 +906,20 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn mark_synced(&self) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta VALUES ('synced', strftime('%Y-%m-%dT%H:%M:%SZ'))
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Когда последняя синхронизация дошла до конца.
+    pub fn synced(&self) -> Result<Option<String>> {
+        self.meta("synced")
+    }
+
     /// Стирает заметки, картинки и настройки.
     pub fn wipe(&self) -> Result<()> {
         let tx = self.write()?;

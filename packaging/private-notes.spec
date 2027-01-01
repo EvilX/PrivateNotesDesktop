@@ -17,6 +17,7 @@ BuildRequires:  rust >= 1.95
 BuildRequires:  gcc
 BuildRequires:  glib2-devel
 BuildRequires:  pkgconfig(gtk4) >= 4.14
+BuildRequires:  pkgconfig(x11)
 BuildRequires:  pkgconfig(libadwaita-1) >= 1.5
 BuildRequires:  desktop-file-utils
 BuildRequires:  appstream

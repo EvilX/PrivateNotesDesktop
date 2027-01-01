@@ -44,6 +44,10 @@ pub trait TokenStore: Send + Sync {
     fn load(&self) -> Option<Tokens>;
     fn save(&self, tokens: &Tokens);
     fn clear(&self);
+    /// Читает заново: токены мог обновить другой процесс.
+    fn reload(&self) -> Option<Tokens> {
+        self.load()
+    }
 }
 
 #[derive(Debug)]
@@ -368,6 +372,12 @@ impl HttpRemote {
         if tokens.access != used {
             return Ok(tokens.access.clone());
         }
+        // Старый refresh сервер уже не примет, и вход пришлось бы повторить.
+        if let Some(fresh) = self.store.reload().filter(|t| t.access != tokens.access) {
+            let access = fresh.access.clone();
+            *current = Some(fresh);
+            return Ok(access);
+        }
         let body = json!({"refresh": tokens.refresh});
         match self.send("POST", "/auth/refresh", &Payload::Json(&body), None) {
             Ok(body) => {
@@ -389,13 +399,12 @@ impl HttpRemote {
     fn call(&self, method: &str, path: &str, payload: Payload) -> Result<Vec<u8>, RemoteError> {
         let access = self.tokens.lock().unwrap().as_ref().map(|t| t.access.clone());
         let mut access = access.ok_or(RemoteError::SessionExpired)?;
-        for attempt in 0..2 {
+        // Дважды: токен, взятый у другого процесса, тоже мог устареть.
+        for attempt in 0..3 {
             match self.send(method, path, &payload, Some(&access)) {
                 Ok(body) => return Ok(body),
                 Err(Failure::Other(e)) => return Err(e),
-                Err(Failure::Unauthorized(code, _))
-                    if code == "token_not_valid" && attempt == 0 =>
-                {
+                Err(Failure::Unauthorized(code, _)) if code == "token_not_valid" && attempt < 2 => {
                     access = self.refresh(&access)?;
                 }
                 Err(Failure::Unauthorized(..)) => break,

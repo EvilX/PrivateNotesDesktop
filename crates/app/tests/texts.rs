@@ -37,13 +37,11 @@ fn sizes_are_short() {
 
 #[test]
 fn status_shows_only_what_matters() {
-    use private_notes::window::status_text;
+    use private_notes::window::pending_text;
     use private_notes_core::store::Pending;
-    let none = Pending::default();
-    assert_eq!(status_text(Some(true), none), "● Online");
-    assert_eq!(status_text(Some(false), none), "○ Offline");
-    let text = status_text(Some(false), Pending { count: 2, errors: 1 });
-    assert!(text.contains(": 2") && text.contains(": 1") && text.ends_with("○ Offline"), "{text}");
+    assert_eq!(pending_text(Pending::default()), "");
+    let text = pending_text(Pending { count: 2, errors: 1 });
+    assert!(text.contains("Errors: 1") && text.contains("Not sent: 2"), "{text}");
 }
 
 #[test]

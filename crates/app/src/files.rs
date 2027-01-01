@@ -1,6 +1,7 @@
 //! Вложения заметки: список, добавление, открытие, сохранение и удаление.
 
 use crate::dialogs::{confirm, popup_menu};
+use crate::dragging::{self, Item};
 use crate::online::{Rows, icon_button, message, request, row};
 use crate::size::format_size;
 use crate::tr;
@@ -55,7 +56,94 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.create(true).truncate(true).write(true).mode(0o600).open(path)?.write_all(bytes)
 }
 
-/// Скачивает файл и открывает его в программе по умолчанию.
+/// Скачанные файлы, кроме картинок заметок: те хранит база. У каждого свой каталог.
+pub fn cache_dir() -> PathBuf {
+    glib::user_cache_dir().join("private-notes").join("files")
+}
+
+fn cached(dir: &Path) -> Option<(String, PathBuf)> {
+    let file = std::fs::read_dir(dir).ok()?.flatten().next()?;
+    Some((file.file_name().into_string().ok()?, file.path()))
+}
+
+pub fn cache_size(cache: &Path) -> u64 {
+    let Ok(dirs) = std::fs::read_dir(cache) else { return 0 };
+    let files = dirs.flatten().filter_map(|dir| cached(&dir.path()));
+    files.filter_map(|(_, path)| path.metadata().ok()).map(|file| file.len()).sum()
+}
+
+pub fn clear_cache(cache: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(cache) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Скачивает файл по свежему адресу: адрес из списка мог устареть.
+pub fn download(remote: &HttpRemote, id: ServerId) -> Result<(RAttachment, Vec<u8>), RemoteError> {
+    let file = remote.attachment(id)?;
+    let bytes = remote.download(&file.url)?;
+    // Вместо файла могла прийти страница входа в Wi-Fi.
+    if bytes.len() as u64 != file.size {
+        return Err(RemoteError::Offline);
+    }
+    Ok((file, bytes))
+}
+
+/// Имя и содержимое файла из кэша, а если его там нет — с сервера.
+pub fn fetch(
+    remote: &HttpRemote,
+    id: ServerId,
+    cache: &Path,
+) -> Result<(String, Vec<u8>), RemoteError> {
+    let dir = cache.join(id.to_string());
+    if let Some((name, path)) = cached(&dir)
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        return Ok((name, bytes));
+    }
+    let (file, bytes) = download(remote, id)?;
+    let name = safe_name(&file.filename);
+    // Сначала рядом: прерванная запись не должна сойти за целый файл.
+    let partial = cache.join(format!("{id}.part"));
+    let saved = write_private(&partial, &bytes)
+        .and_then(|()| std::fs::create_dir_all(&dir))
+        .and_then(|()| std::fs::rename(&partial, dir.join(&name)));
+    if let Err(e) = saved {
+        // Файл уже скачан, кэш только ускорил бы следующее открытие.
+        eprintln!("кэш: {e}");
+        let _ = std::fs::remove_file(partial);
+    }
+    Ok((name, bytes))
+}
+
+/// Открывает копию файла, который лежит на этом компьютере.
+pub fn open_copy(
+    window: &impl IsA<gtk::Window>,
+    id: ServerId,
+    name: &str,
+    file: &Path,
+    failed: impl Fn(&str) + 'static,
+) {
+    let path = opened_dir().join(id.to_string()).join(safe_name(name));
+    match std::fs::read(file).and_then(|bytes| write_private(&path, &bytes)) {
+        Ok(()) => launch(Some(window.upcast_ref()), &path, failed),
+        Err(e) => failed(&e.to_string()),
+    }
+}
+
+fn launch(window: Option<&gtk::Window>, path: &Path, failed: impl Fn(&str) + 'static) {
+    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
+    launcher.launch(window, gio::Cancellable::NONE, move |result| {
+        if let Err(e) = result
+            && !e.matches(gtk::DialogError::Dismissed)
+        {
+            failed(tr!("Could not open the file", "Не удалось открыть файл"));
+        }
+    });
+}
+
+/// Открывает файл в программе по умолчанию.
 pub fn open(
     parent: &impl IsA<gtk::Widget>,
     remote: &HttpRemote,
@@ -64,10 +152,9 @@ pub fn open(
 ) {
     let window = parent.root().and_downcast::<gtk::Window>();
     let call = move |r: &HttpRemote| {
-        // Адрес из списка мог устареть, поэтому берётся новый.
-        let file = r.attachment(id)?;
-        let path = opened_dir().join(id.to_string()).join(safe_name(&file.filename));
-        let bytes = r.download(&file.url)?;
+        let (name, bytes) = fetch(r, id, &cache_dir())?;
+        // Копия: программа может изменить файл, а в кэше он должен остаться как на сервере.
+        let path = opened_dir().join(id.to_string()).join(name);
         Ok(write_private(&path, &bytes).map(|()| path))
     };
     request(remote, call, move |result| {
@@ -76,14 +163,7 @@ pub fn open(
             Ok(Err(e)) => return failed(&e.to_string()),
             Err(e) => return failed(&message(&e)),
         };
-        let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
-        launcher.launch(window.as_ref(), gio::Cancellable::NONE, move |result| {
-            if let Err(e) = result
-                && !e.matches(gtk::DialogError::Dismissed)
-            {
-                failed(tr!("Could not open the file", "Не удалось открыть файл"));
-            }
-        });
+        launch(window.as_ref(), &path, failed);
     });
 }
 
@@ -96,6 +176,8 @@ pub enum FileEvent {
     Uploaded(Vec<(RAttachment, Vec<u8>)>),
     /// Перенести в другую заметку.
     Move(RAttachment),
+    /// Файл потянули.
+    Dragged,
     /// Файла в заметке больше нет.
     Deleted(ServerId),
     Message(String),
@@ -109,6 +191,7 @@ const LOAD_DELAY: Duration = Duration::from_millis(200);
 pub struct Files {
     root: gtk::ScrolledWindow,
     list: Rows,
+    files: RefCell<Vec<RAttachment>>,
     add: gtk::Button,
     remote: RefCell<Option<HttpRemote>>,
     note: Cell<Option<ServerId>>,
@@ -126,6 +209,7 @@ impl Files {
         let files = Rc::new_cyclic(|this: &Weak<Files>| Files {
             root: gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).build(),
             list: Rows::new(""),
+            files: RefCell::default(),
             add: gtk::Button::with_label(tr!("Attach Files…", "Прикрепить файлы…")),
             remote: RefCell::default(),
             note: Cell::default(),
@@ -199,6 +283,7 @@ impl Files {
         if !same {
             self.turn.set(self.turn.get() + 1);
             self.failed.set(false);
+            self.files.borrow_mut().clear();
             self.add.set_sensitive(online && note.is_some());
             (self.listener)(FileEvent::Count(None));
             self.list.show(vec![
@@ -252,6 +337,7 @@ impl Files {
                 let count = result.as_ref().ok();
                 let count = count.map(|l| (l.len(), l.iter().map(|file| file.size).sum()));
                 (files.listener)(FileEvent::Count(count));
+                *files.files.borrow_mut() = result.as_ref().cloned().unwrap_or_default();
                 match result {
                     Ok(list) if list.is_empty() => {
                         let empty = row(tr!("No attachments yet", "Вложений пока нет"), "");
@@ -266,6 +352,11 @@ impl Files {
         );
     }
 
+    /// Файл открытой заметки.
+    pub fn find(&self, id: ServerId) -> Option<RAttachment> {
+        self.files.borrow().iter().find(|file| file.id == id).cloned()
+    }
+
     fn row(&self, file: RAttachment) -> gtk::Widget {
         let row = row(&file.filename, &format_size(file.size));
         let icon =
@@ -277,6 +368,14 @@ impl Files {
         let id = file.id;
         let open = self.with(move |files| files.open(id));
         row.connect_activated(move |_| open());
+        let drag = self.with(|files| (files.listener)(FileEvent::Dragged));
+        let drag = Rc::new(drag);
+        dragging::source(&row, move || {
+            // Не сразу: сначала со строки снимают изображение для указателя.
+            let drag = drag.clone();
+            glib::idle_add_local_once(move || drag());
+            Some(Item::File(id))
+        });
         let button = gtk::Button::builder()
             .icon_name("view-more-symbolic")
             .tooltip_text(tr!("File Actions", "Действия с файлом"))
@@ -417,11 +516,11 @@ impl Files {
             let Ok(target) = dialog.save_future(window.as_ref()).await else { return };
             request(
                 &remote,
-                move |r| r.attachment(id).and_then(|file| r.download(&file.url)),
+                move |r| fetch(r, id, &cache_dir()),
                 move |result| {
                     glib::spawn_future_local(async move {
                         let text = match result {
-                            Ok(bytes) => {
+                            Ok((_, bytes)) => {
                                 let flags = gio::FileCreateFlags::REPLACE_DESTINATION;
                                 let saved =
                                     target.replace_contents_future(bytes, None, false, flags);
@@ -464,7 +563,10 @@ impl Files {
             move |result| {
                 let Some(files) = this.upgrade() else { return };
                 match result {
-                    Ok(()) | Err(RemoteError::NotFound) => (files.listener)(FileEvent::Deleted(id)),
+                    Ok(()) | Err(RemoteError::NotFound) => {
+                        let _ = std::fs::remove_dir_all(cache_dir().join(id.to_string()));
+                        (files.listener)(FileEvent::Deleted(id))
+                    }
                     Err(e) => files.message(&message(&e)),
                 }
                 files.load();

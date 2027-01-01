@@ -95,8 +95,8 @@ fn tag(buffer: &gtk::TextBuffer, name: &str) -> gtk::TextTag {
         }
         Some(Kind::Item { level, checked, .. }) => {
             palette::indent(&tag, MARGIN, INDENT * (level as i32 + 1));
-            tag.set_pixels_above_lines(2);
-            tag.set_pixels_below_lines(2);
+            tag.set_pixels_above_lines(4);
+            tag.set_pixels_below_lines(4);
             if checked == Some(true) {
                 tag.set_foreground_rgba(Some(&gdk::RGBA::new(0.5, 0.5, 0.5, 1.0)));
             }
@@ -110,8 +110,9 @@ fn tag(buffer: &gtk::TextBuffer, name: &str) -> gtk::TextTag {
                 tag.set_paragraph_background_rgba(Some(&GREY));
             }
             tag.set_left_margin(MARGIN + 8);
-            tag.set_pixels_above_lines(0);
-            tag.set_pixels_below_lines(0);
+            tag.set_pixels_above_lines(2);
+            tag.set_pixels_below_lines(2);
+            tag.set_pixels_inside_wrap(4);
         }
         _ => match name {
             "b" => tag.set_weight(700),

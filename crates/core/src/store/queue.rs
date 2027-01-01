@@ -654,7 +654,72 @@ impl Store {
         Ok(true)
     }
 
-    pub(crate) fn needs_image(&self, server_id: ServerId) -> Result<bool> {
+    /// Забирает заметку из другой базы вместе с вложениями, которые есть в её тексте.
+    pub fn import_note(
+        &self,
+        from: &Store,
+        note: Id,
+        project: Id,
+        category: Option<Id>,
+    ) -> Result<Id> {
+        let super::Note { info, mut text } = from.note(note)?.ok_or(Error::NotFound)?;
+        let files = from
+            .conn
+            .prepare("SELECT id, filename, content_type FROM attachment WHERE note = ?")?
+            .query_map([note], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<(Id, String, String)>>>()?;
+        let id = Id::new_v4();
+        let mut copies = Vec::new();
+        for (file, filename, content_type) in files {
+            let copy = Id::new_v4();
+            let changed = replace_target(&text, &target(file), &target(copy));
+            if changed == text {
+                continue;
+            }
+            self.write_file(copy, &fs::read(from.file(file))?)?;
+            text = changed;
+            copies.push((copy, filename, content_type));
+        }
+        // Одной записью: синхронизация не должна увидеть заметку без текста.
+        let tx = self.write()?;
+        tx.execute(
+            "INSERT INTO note (id, project, category, title, text, created_at, updated_at, dirty)
+             VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ'),
+               strftime('%Y-%m-%dT%H:%M:%fZ'), 1)",
+            params![id, project, category, info.title, text],
+        )?;
+        for (copy, filename, content_type) in copies {
+            tx.execute(
+                "INSERT INTO attachment (id, note, filename, content_type) VALUES (?, ?, ?, ?)",
+                params![copy, id, filename, content_type],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Заметка на сервере целиком, вместе с вложениями.
+    pub fn is_sent(&self, note: Id) -> Result<bool> {
+        let clean: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM note
+               WHERE id = ? AND server_id IS NOT NULL AND NOT dirty AND NOT deleted)",
+            [note],
+            |r| r.get(0),
+        )?;
+        Ok(clean && self.images_to_send(note)?.is_empty())
+    }
+
+    /// У заметки есть неотправленные правки.
+    pub(crate) fn is_edited(&self, server: ServerId) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM note WHERE server_id = ? AND dirty)",
+            [server],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Картинка есть на сервере, но не на этом компьютере.
+    pub fn needs_image(&self, server_id: ServerId) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM attachment WHERE server_id = ? AND state = 0)",
             [server_id],
@@ -663,11 +728,13 @@ impl Store {
     }
 
     /// `None`: загрузить картинку нельзя, больше не пробовать.
-    pub(crate) fn image_loaded(&self, server_id: ServerId, bytes: Option<&[u8]>) -> Result<()> {
+    pub fn image_loaded(&self, server_id: ServerId, bytes: Option<&[u8]>) -> Result<()> {
+        // Картинку добавили здесь: файл лежит под своим прежним id.
+        let Some(image) = self.attachment(server_id)? else { return Ok(()) };
         // Вместо картинки мог прийти чужой HTML.
         let bytes = bytes.filter(|b| image_type(b) != "application/octet-stream");
         if let Some(bytes) = bytes {
-            self.write_file(server_id, bytes)?;
+            self.write_file(image.id, bytes)?;
         }
         self.conn.execute(
             "UPDATE attachment SET state = ?2 WHERE server_id = ?1 AND state = 0",
@@ -676,14 +743,33 @@ impl Store {
         Ok(())
     }
 
-    /// Заметки, у которых не загрузились картинки.
-    pub(crate) fn notes_without_images(&self) -> Result<Vec<ServerId>> {
+    /// Картинки, которые можно скачать снова. Картинки изменённой заметки остаются:
+    /// если её удалят на сервере, взять их будет негде.
+    fn cached_images(&self) -> Result<Vec<Id>> {
         let mut query = self.conn.prepare_cached(
-            "SELECT DISTINCT n.server_id FROM note n JOIN attachment a ON a.note = n.id
-             WHERE a.state = 0 AND NOT n.deleted AND n.server_id IS NOT NULL",
+            "SELECT a.id FROM attachment a JOIN note n ON n.id = a.note
+             WHERE a.server_id IS NOT NULL AND a.state = 1 AND NOT n.dirty",
         )?;
         let list = query.query_map([], |r| r.get(0))?;
         Ok(list.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Сколько байт занимают скачанные картинки.
+    pub fn images_size(&self) -> Result<u64> {
+        let files = self.cached_images()?.into_iter();
+        Ok(files.filter_map(|id| fs::metadata(self.file(id)).ok()).map(|file| file.len()).sum())
+    }
+
+    /// Удаляет скачанные картинки. Они загрузятся снова, когда откроют заметку.
+    pub fn clear_images(&self) -> Result<()> {
+        for id in self.cached_images()? {
+            self.conn.execute("UPDATE attachment SET state = 0 WHERE id = ?", [id])?;
+            match fs::remove_file(self.file(id)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Возвращает `true`, если что-то изменилось.

@@ -656,3 +656,46 @@ fn trash_is_tall() {
         assert!(done, "{height}: {heights:?}");
     }
 }
+
+/// Файл скачивается один раз, дальше берётся из кэша, даже без сервера.
+#[test]
+fn files_are_cached() {
+    use private_notes::files::{cache_size, clear_cache, fetch};
+    let body = json!({"a": 1});
+    let size = body.to_string().len();
+    let (base, calls) = serve(move |call, _| match call {
+        "GET /x" => (200, body.clone()),
+        _ => (
+            200,
+            json!({"id": ID, "filename": "a/b.json", "content_type": "x/y", "size": size,
+            "is_image": false, "url": "/x", "note": ID}),
+        ),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("files");
+    let (remote, id) = (remote(base), ID.parse().unwrap());
+    assert_eq!(cache_size(&cache), 0);
+    let first = fetch(&remote, id, &cache).unwrap();
+    assert_eq!(first, ("a_b.json".to_owned(), br#"{"a":1}"#.to_vec()));
+    let asked = calls.lock().unwrap().len();
+    assert_eq!(fetch(&remote, id, &cache).unwrap(), first);
+    assert_eq!(calls.lock().unwrap().len(), asked);
+    assert_eq!(cache_size(&cache), size as u64);
+    clear_cache(&cache).unwrap();
+    assert_eq!(cache_size(&cache), 0);
+    fetch(&remote, id, &cache).unwrap();
+    assert!(calls.lock().unwrap().len() > asked);
+}
+
+/// Страница входа в Wi-Fi вместо файла в кэш не попадает.
+#[test]
+fn wrong_answer_is_not_cached() {
+    use private_notes::files::{cache_size, fetch};
+    let (base, _) = serve(|call, _| match call {
+        "GET /x" => (200, json!("Wi-Fi")),
+        _ => (200, file("a.pdf")),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    assert!(fetch(&remote(base), ID.parse().unwrap(), dir.path()).is_err());
+    assert_eq!(cache_size(dir.path()), 0);
+}

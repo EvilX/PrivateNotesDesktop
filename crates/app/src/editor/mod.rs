@@ -5,6 +5,7 @@ mod images;
 mod toolbar;
 mod view;
 
+use crate::dragging;
 use crate::size::format_size;
 use crate::tr;
 use adw::prelude::*;
@@ -55,6 +56,10 @@ pub enum EditorEvent {
     Attach,
     /// Открыть файл, на который ссылается текст.
     OpenFile(Id),
+    /// Вложение бросили в текст: вставить его в место курсора.
+    DropFile(Id),
+    /// В тексте картинки, которых нет на этом компьютере.
+    NeedImages(Vec<Id>),
 }
 
 struct Snapshot {
@@ -167,10 +172,14 @@ impl Editor {
         let rich = RichBuffer::new();
         let view = RichView::new(rich.buffer());
         text_view(view.upcast_ref());
-        view.set_pixels_above_lines(4);
-        view.set_pixels_below_lines(4);
-        view.set_pixels_inside_wrap(2);
-        let source = gtk::TextView::builder().monospace(true).pixels_inside_wrap(2).build();
+        view.set_pixels_above_lines(6);
+        view.set_pixels_below_lines(6);
+        view.set_pixels_inside_wrap(5);
+        let source = gtk::TextView::builder()
+            .monospace(true)
+            .pixels_below_lines(5)
+            .pixels_inside_wrap(5)
+            .build();
         text_view(&source);
 
         let title = gtk::Entry::builder()
@@ -349,6 +358,17 @@ impl Editor {
         }
         self.view.add_controller(shortcuts);
 
+        let (this, editor) = (self.this.clone(), self.this.clone());
+        dragging::text_target(
+            &self.split,
+            move || this.upgrade().map(|editor| editor.text_view().clone()),
+            move |id| {
+                if let Some(editor) = editor.upgrade() {
+                    editor.emit(EditorEvent::DropFile(id));
+                }
+            },
+        );
+
         let click = gtk::GestureClick::new();
         click.set_propagation_phase(gtk::PropagationPhase::Capture);
         let this = self.this.clone();
@@ -415,13 +435,18 @@ impl Editor {
     }
 
     /// Поле, в котором сейчас пишут.
-    fn current_view(&self) -> &gtk::TextView {
+    pub fn text_view(&self) -> &gtk::TextView {
         if self.markdown.get() { &self.source } else { self.view.upcast_ref() }
     }
 
     /// Виджет, который показывает вложения.
     pub fn set_files_panel(&self, panel: &impl IsA<gtk::Widget>) {
         self.split.set_sidebar(Some(panel));
+    }
+
+    /// Для окна без панели вложений.
+    pub fn stand_alone(&self) {
+        self.files.button.set_visible(false);
     }
 
     pub fn show_files(&self, show: bool) {
@@ -466,7 +491,7 @@ impl Editor {
     }
 
     pub fn focus_text(&self) {
-        self.current_view().grab_focus();
+        self.text_view().grab_focus();
     }
 
     pub fn has_focus(&self) -> bool {
@@ -474,13 +499,13 @@ impl Editor {
     }
 
     pub fn scroll_to_cursor(&self) {
-        let view = self.current_view();
+        let view = self.text_view();
         view.scroll_to_mark(&view.buffer().get_insert(), 0.0, false, 0.0, 0.0);
     }
 
     /// Первая видимая строка.
     pub fn top_line(&self) -> i32 {
-        let view = self.current_view();
+        let view = self.text_view();
         view.line_at_y(view.visible_rect().y()).0.line()
     }
 
@@ -517,6 +542,23 @@ impl Editor {
         buffer.place_cursor(&buffer.iter_at_offset(cursor.min(buffer.char_count())));
         self.loading.set(false);
         self.toolbar.update(&self.rich);
+        self.ask_images();
+    }
+
+    /// Просит картинки, вместо которых показаны заглушки. В исходнике их не видно.
+    pub fn ask_images(&self) {
+        if self.markdown.get() {
+            return;
+        }
+        let missing: Vec<Id> = buffer::targets(self.rich.buffer())
+            .iter()
+            .filter(|target| !self.images.borrow().contains_key(*target))
+            .filter_map(|target| target.strip_prefix("attachment:")?.parse().ok())
+            .filter(|id| self.store.needs_image(*id).unwrap_or(false))
+            .collect();
+        if !missing.is_empty() {
+            self.emit(EditorEvent::NeedImages(missing));
+        }
     }
 
     /// Перерисовывает открытую заметку, не сдвигая курсор и прокрутку.
@@ -527,7 +569,7 @@ impl Editor {
     /// Выполняет `change`, после которого высота строк другая, и возвращает наверх
     /// ту же строку.
     pub fn keep_place<T>(&self, change: impl FnOnce() -> T) -> T {
-        let view = self.current_view();
+        let view = self.text_view();
         let scroll = view.vadjustment().map_or(0.0, |a| a.value());
         let (line, y) = view.line_at_y(view.visible_rect().y());
         let (line, shift) = (line.line(), scroll - y as f64);
@@ -772,7 +814,7 @@ impl Editor {
     }
 
     fn update_warning(&self, error: Option<String>) {
-        let too_long = self.current_view().buffer().char_count() as usize > MAX_TEXT;
+        let too_long = self.text_view().buffer().char_count() as usize > MAX_TEXT;
         let text = if too_long {
             tr!(
                 "The note is longer than 1,000,000 characters. It is kept on this computer, but the server will not accept it",
@@ -1202,7 +1244,7 @@ impl Editor {
             } else if let Some(text) = text {
                 editor.paste_text(&text, clipboard.is_local());
             }
-            let view = editor.current_view();
+            let view = editor.text_view();
             view.scroll_mark_onscreen(&view.buffer().get_insert());
         });
     }

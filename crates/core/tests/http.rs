@@ -244,6 +244,25 @@ fn refresh_saves_before_retry() {
     assert_eq!(store.load().unwrap().access, "new");
 }
 
+/// Токены обновил другой процесс: старый refresh сервер счёл бы украденным.
+#[test]
+fn tokens_of_another_process_are_used() {
+    let site = site(refreshing);
+    let (remote, store) = remote(&site);
+    let fresh = |access: &str| Tokens { access: access.into(), refresh: "r2".into() };
+    *store.0.lock().unwrap() = Some(fresh("new"));
+    assert_eq!(remote.projects().unwrap(), []);
+    let refreshes =
+        || site.calls.lock().unwrap().iter().filter(|c| c.url.ends_with("/refresh")).count();
+    assert_eq!(refreshes(), 0);
+
+    // И они успели устареть.
+    let (remote, store) = self::remote(&site);
+    *store.0.lock().unwrap() = Some(fresh("newer, but expired"));
+    assert_eq!(remote.projects().unwrap(), []);
+    assert_eq!(refreshes(), 1);
+}
+
 #[test]
 fn parallel_requests_refresh_once() {
     let site = site(refreshing);

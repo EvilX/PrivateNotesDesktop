@@ -250,18 +250,23 @@ pub fn parse(text: &str) -> Vec<Block> {
         .collect()
 }
 
-/// Меняет адрес картинок, не трогая остальной текст.
+/// Меняет адрес картинок и ссылок, не трогая остальной текст.
 pub fn replace_target(text: &str, from: &str, to: &str) -> String {
     let mut result = text.to_owned();
-    let places: Vec<usize> = Parser::new_ext(text, options())
+    let mut places: Vec<usize> = Parser::new_ext(text, options())
         .into_offset_iter()
         .filter_map(|(event, range)| match event {
-            Event::Start(Tag::Image { dest_url, .. }) if *dest_url == *from => {
+            Event::Start(Tag::Image { dest_url, .. } | Tag::Link { dest_url, .. })
+                if *dest_url == *from =>
+            {
                 text[range.clone()].rfind(from).map(|at| range.start + at)
             }
             _ => None,
         })
         .collect();
+    // Картинка бывает внутри ссылки, и тогда места идут не по порядку.
+    places.sort_unstable();
+    places.dedup();
     for at in places.into_iter().rev() {
         result.replace_range(at..at + from.len(), to);
     }

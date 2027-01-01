@@ -2,7 +2,7 @@
 
 use crate::categories::column_header;
 use crate::dialogs::{MenuItem, on_context_menu, popup_menu};
-use crate::dragging::{self, Item};
+use crate::dragging::{self, Item, Zones};
 use crate::{config, dates, tr};
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -18,6 +18,8 @@ pub enum NoteAction {
     Share(Id),
     Files(Id),
     Move(Id),
+    /// Переложить в заметку вложение открытой.
+    PutFile(Id, Id),
     Delete(Id),
     /// Выбран другой порядок или изменился запрос поиска.
     Reorder,
@@ -169,6 +171,33 @@ impl Notes {
                 let info = info.borrow::<NoteInfo>();
                 Some(Item::Note(info.id, info.category))
             });
+            let note = {
+                let item = item.downgrade();
+                move || {
+                    let info = item.upgrade().and_then(|i| i.item());
+                    let info = info.and_downcast::<glib::BoxedAnyObject>()?;
+                    let id = info.borrow::<NoteInfo>().id;
+                    Some(id)
+                }
+            };
+            let (notes, over) = (this.clone(), note.clone());
+            let action = this.clone();
+            dragging::target(
+                &row,
+                false,
+                move |item, _| {
+                    let open = notes.upgrade().and_then(|notes| notes.selected());
+                    let inside = matches!(item, Item::File(_)) && over() != open;
+                    Zones { inside, ..Zones::default() }
+                },
+                move |item, _| {
+                    if let (Some(notes), Some(note), Item::File(file)) =
+                        (action.upgrade(), note(), item)
+                    {
+                        (notes.listener)(NoteAction::PutFile(file, note));
+                    }
+                },
+            );
             let (this, item) = (this.clone(), item.downgrade());
             let open = move |parent: &gtk::Widget, at| {
                 let info = item.upgrade().and_then(|i| i.item());

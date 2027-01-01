@@ -65,6 +65,7 @@ pub fn styles() {
              .palette-check { min-width: 20px; min-height: 20px; border-radius: 10px; opacity: 0;
                  background: @accent_bg_color; color: @accent_fg_color; -gtk-icon-size: 14px; }
              flowboxchild:selected .palette-check { opacity: 1; }
+             .quick-cover { background: @window_bg_color; }
              .note-actions { min-width: 24px; min-height: 24px; padding: 0; }
              .colors { padding: 6px; }
              .colors button { min-width: 34px; min-height: 34px; padding: 0; border-radius: 9999px; }
@@ -128,7 +129,7 @@ fn show_login(app: &adw::Application, store: Rc<Store>) {
     });
 }
 
-fn show_error(app: &adw::Application, error: &store::Error) {
+pub fn show_error(app: &adw::Application, error: &store::Error) {
     let text = match error {
         store::Error::NewerSchema => tr!(
             "The notes were saved by a newer version of the app. Update it to continue",

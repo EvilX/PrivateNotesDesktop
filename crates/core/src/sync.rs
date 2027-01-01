@@ -428,18 +428,16 @@ impl Cycle<'_> {
                 Err(_) => return Err(SyncError::Offline),
             }
         }
-        for server in self.store.notes_without_images()? {
-            if let Ok(note) = self.split(|r| r.note(server))? {
-                self.load_images(&note)?;
-            }
-        }
         Ok(())
     }
 
     fn apply(&self, note: &RNote) -> Result<()> {
+        // Может получиться копия заметки, а ей нужны свои картинки.
+        if self.store.is_edited(note.info.id)? {
+            self.load_images(note)?;
+        }
         if self.store.apply_note(note, self.suffix)? {
             (self.on_change)();
-            self.load_images(note)?;
         }
         Ok(())
     }
@@ -450,10 +448,10 @@ impl Cycle<'_> {
                 continue;
             }
             match self.split(|r| r.download(&image.url))? {
-                Ok(bytes) if is_page(&bytes) => continue,
+                Ok(bytes) if is_page(&bytes) => return Err(SyncError::Offline),
                 Ok(bytes) => self.store.image_loaded(image.id, Some(&bytes))?,
                 Err(Refusal::NotFound) => self.store.image_loaded(image.id, None)?,
-                Err(_) => continue,
+                Err(_) => return Err(SyncError::Offline),
             }
             (self.on_change)();
         }

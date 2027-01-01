@@ -2,7 +2,7 @@
 
 use crate::categories::{Categories, CategoryAction};
 use crate::dialogs::{
-    ask_name, ask_project, choose_category_place, choose_note, choose_note_place, confirm,
+    ask, ask_name, ask_project, choose_category_place, choose_note, choose_note_place, confirm,
     popup_menu,
 };
 use crate::editor::{Editor, EditorEvent};
@@ -16,21 +16,22 @@ use crate::secrets::Keyring;
 use crate::tabs::{TabAction, Tabs};
 use crate::trash::{self, Restored, Trash};
 use crate::{
-    APP_ID, account, app, conflict_suffix, files, palette, settings, shares, tr, view_menu,
+    APP_ID, account, app, conflict_suffix, dates, files, palette, quick, schedule, settings,
+    shares, tr, view_menu,
 };
 use adw::prelude::*;
 use gtk::{gio, glib};
 use private_notes_core::http::{HttpRemote, TokenStore, Tokens};
-use private_notes_core::remote::{RAttachment, Remote, ServerId};
+use private_notes_core::remote::{RAttachment, Remote, RemoteError, ServerId};
 use private_notes_core::store::{self, Category, Id, NoteFilter, Pending, Project, Store};
-use private_notes_core::worker::{Event, Worker};
+use private_notes_core::worker::{Event, Schedule, Worker};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+const SYNC_RETRY: Duration = Duration::from_secs(60);
 const PLACES: &str = "places";
 /// Последнее место, выбранное в диалоге переноса.
 const LAST_NOTE_MOVE: &str = "last-note-move";
@@ -62,8 +63,15 @@ pub struct Window {
     trash: RefCell<Weak<Trash>>,
     /// Восстановленная заметка, которую нужно открыть, когда она придёт с сервера,
     /// и нужны ли её вложения.
+    /// Картинки, которые сейчас скачиваются.
+    fetching: RefCell<HashSet<ServerId>>,
     arriving: Cell<Option<(ServerId, bool, Instant)>>,
+    synced: gtk::Label,
     status: gtk::Label,
+    dot: gtk::Label,
+    connection: gtk::Label,
+    /// Синхронизация при старте выключена, а другой ещё не было: о связи ничего не известно.
+    idle: Cell<bool>,
     /// Масштаб в меню.
     percent: RefCell<Option<gtk::Button>>,
     projects: RefCell<Vec<Project>>,
@@ -117,7 +125,8 @@ fn parse_places(text: &str) -> HashMap<Id, Position> {
     text.lines().filter_map(parse).collect()
 }
 
-pub fn status_text(online: Option<bool>, pending: Pending) -> String {
+/// Неотправленное. Пусто, если всё на сервере.
+pub fn pending_text(pending: Pending) -> String {
     let mut parts = Vec::new();
     if pending.errors > 0 {
         parts.push(format!("{}: {}", tr!("Errors", "Ошибок"), pending.errors));
@@ -125,15 +134,16 @@ pub fn status_text(online: Option<bool>, pending: Pending) -> String {
     if pending.count > 0 {
         parts.push(format!("{}: {}", tr!("Not sent", "Не отправлено"), pending.count));
     }
-    parts.push(
-        match online {
-            Some(true) => "● Online",
-            Some(false) => "○ Offline",
-            None => tr!("◌ Connecting…", "◌ Подключение…"),
-        }
-        .to_owned(),
-    );
     parts.join("   ")
+}
+
+/// Точка и слово о связи.
+fn online_text(online: Option<bool>) -> (&'static str, &'static str) {
+    match online {
+        Some(true) => ("●", "Online"),
+        Some(false) => ("○", "Offline"),
+        None => ("◌", tr!("Connecting…", "Подключение…")),
+    }
 }
 
 impl Window {
@@ -208,8 +218,17 @@ impl Window {
                     }
                 }),
                 trash: RefCell::default(),
+                fetching: RefCell::default(),
                 arriving: Cell::default(),
+                synced: gtk::Label::builder()
+                    .xalign(0.0)
+                    .hexpand(true)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .build(),
                 status: gtk::Label::new(None),
+                dot: gtk::Label::new(None),
+                connection: gtk::Label::new(None),
+                idle: Cell::default(),
                 percent: RefCell::new(None),
                 projects: RefCell::default(),
                 project: Cell::new(
@@ -327,16 +346,23 @@ impl Window {
             }
         });
 
-        self.status.set_halign(gtk::Align::End);
-        self.status.set_margin_end(12);
-        self.status.set_margin_top(4);
-        self.status.set_margin_bottom(4);
-        self.status.add_css_class("caption");
+        let status = gtk::Box::builder()
+            .spacing(6)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(4)
+            .margin_bottom(4)
+            .css_classes(["caption"])
+            .build();
+        self.status.set_margin_end(6);
+        for label in [&self.synced, &self.status, &self.dot, &self.connection] {
+            status.append(label);
+        }
 
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
         view.add_top_bar(&self.banner);
-        view.add_bottom_bar(&self.status);
+        view.add_bottom_bar(&status);
         view.set_bottom_bar_style(adw::ToolbarStyle::RaisedBorder);
         view.set_top_bar_style(adw::ToolbarStyle::RaisedBorder);
         view.set_content(Some(&self.toasts));
@@ -363,11 +389,33 @@ impl Window {
                     return;
                 }
                 EditorEvent::OpenFile(id) => return window.open_file(id),
+                EditorEvent::NeedImages(ids) => return window.fetch_images(ids),
+                EditorEvent::DropFile(id) => {
+                    if let (Some(note), Some(file)) = (window.editor.note(), window.files.find(id))
+                    {
+                        window.insert_file(note, file);
+                    }
+                    return;
+                }
             }
             window.local_change();
         });
 
         self.action("sync", Self::kick);
+        // Заметку добавил другой процесс: он вызывает это действие через D-Bus.
+        let added = gio::SimpleAction::new(quick::ADDED, None);
+        let this = self.this.clone();
+        added.connect_activate(move |_, _| {
+            if let Some(window) = this.upgrade() {
+                window.local_change();
+            }
+        });
+        self.app.add_action(&added);
+        self.action("reschedule", |w| {
+            if let Some(worker) = &*w.worker.borrow() {
+                worker.set_interval(schedule::interval());
+            }
+        });
         self.action("new-note", |w| w.note_action(NoteAction::New));
         for place in 0..hotkeys::PROJECTS {
             let name = Hotkey::Project(place).action();
@@ -529,6 +577,8 @@ impl Window {
     fn start_worker(&self, tokens: Option<Tokens>) {
         let (keyring, server) = (self.keyring.clone(), self.account.server.clone());
         let this = self.this.clone();
+        // Токены есть сразу после входа: тогда без синхронизации окно осталось бы пустым.
+        let entered = tokens.is_some();
         glib::spawn_future_local(async move {
             // Хранилище ключей может ждать, пока пользователь его разблокирует.
             let remote = gio::spawn_blocking({
@@ -554,9 +604,19 @@ impl Window {
             }
             window.remote.replace(Some(remote.clone()));
             window.follow_files(false);
+            window.editor.ask_images();
             let suffix = conflict_suffix().to_owned();
+            let schedule = Schedule {
+                interval: schedule::interval(),
+                at_start: entered || schedule::at_start(),
+                delay: SYNC_DELAY,
+                retry: SYNC_RETRY,
+            };
+            let pending = window.store.pending().unwrap_or_default();
+            window.idle.set(!schedule.at_start && pending.count == 0);
+            window.update_status();
             let (worker, events) =
-                Worker::spawn(app::data_dir(), Box::new(remote), suffix, SYNC_INTERVAL, SYNC_DELAY);
+                Worker::spawn(app::data_dir(), Box::new(remote), suffix, schedule);
             *window.worker.borrow_mut() = Some(worker);
             drop(window);
             while let Ok(event) = events.recv().await {
@@ -574,6 +634,7 @@ impl Window {
                 if online {
                     self.follow_files(false);
                     self.files.retry();
+                    self.editor.ask_images();
                 }
             }
             Event::Changed => {
@@ -781,6 +842,7 @@ impl Window {
                 self.editor.insert_files(&files);
             }
             FileEvent::Move(file) => self.ask_move_file(file),
+            FileEvent::Dragged => self.editor.uncover(),
             FileEvent::Deleted(id) => self.file_gone(id),
             FileEvent::Message(text) => self.toast(&text),
             FileEvent::Close => self.editor.show_files(false),
@@ -793,38 +855,66 @@ impl Window {
         self.editor.forget_file(id);
     }
 
+    /// Предупреждение, если файл виден в тексте открытой заметки.
+    fn file_hint(&self, id: ServerId) -> Option<&'static str> {
+        self.editor.flush();
+        let text = self.store.note(self.editor.note()?).ok()??.text;
+        text.contains(&format!("attachment:{id}")).then_some(tr!(
+            "The text of this note will no longer show the file",
+            "В тексте этой заметки файла не станет видно"
+        ))
+    }
+
+    /// Файл открытой заметки бросили на другую.
+    fn put_file(&self, id: ServerId, note: Id) {
+        let Some(file) = self.files.find(id) else { return };
+        let Some((_, target)) = self.on_server(note) else { return };
+        let Some(hint) = self.file_hint(id) else { return self.move_file(id, target) };
+        let this = self.this.clone();
+        ask(
+            &self.window,
+            &tr!("Move “{}”", "Перенести «{}»").replace("{}", &file.filename),
+            hint,
+            tr!("Move", "Перенести"),
+            move || {
+                if let Some(window) = this.upgrade() {
+                    window.move_file(id, target);
+                }
+            },
+        );
+    }
+
+    fn move_file(&self, id: ServerId, target: ServerId) {
+        let Some(remote) = self.online() else { return };
+        let this = self.this.clone();
+        request(
+            &remote,
+            move |r| r.move_attachment(id, target),
+            move |result| {
+                let Some(window) = this.upgrade() else { return };
+                match result {
+                    Ok(_) => window.file_gone(id),
+                    Err(e) => window.toast(&message(&e)),
+                }
+                window.follow_files(true);
+            },
+        );
+    }
+
     fn ask_move_file(&self, file: RAttachment) {
         let Some(note) = self.editor.note() else { return };
-        self.editor.flush();
-        let text = self.store.note(note).ok().flatten().map(|note| note.text);
-        let used = text.is_some_and(|text| text.contains(&format!("attachment:{}", file.id)));
         let (this, id) = (self.this.clone(), file.id);
         choose_note(
             &self.window,
             &self.store,
             &tr!("Move “{}”", "Перенести «{}»").replace("{}", &file.filename),
             tr!("Move", "Перенести"),
-            used.then_some(tr!(
-                "The text of this note will no longer show the file",
-                "В тексте этой заметки файла не станет видно"
-            )),
+            self.file_hint(id),
             Some(note),
             move |target| {
-                let Some(window) = this.upgrade() else { return };
-                let Some(remote) = window.online() else { return };
-                let this = this.clone();
-                request(
-                    &remote,
-                    move |r| r.move_attachment(id, target),
-                    move |result| {
-                        let Some(window) = this.upgrade() else { return };
-                        match result {
-                            Ok(_) => window.file_gone(id),
-                            Err(e) => window.toast(&message(&e)),
-                        }
-                        window.follow_files(true);
-                    },
-                );
+                if let Some(window) = this.upgrade() {
+                    window.move_file(id, target);
+                }
             },
         );
     }
@@ -870,6 +960,34 @@ impl Window {
                 }
             },
         );
+    }
+
+    /// Скачивает картинки открытой заметки. О неудаче говорят заглушки, а повтор будет
+    /// при следующей синхронизации.
+    fn fetch_images(&self, ids: Vec<ServerId>) {
+        let Some(remote) = self.remote.borrow().clone() else { return };
+        for id in ids {
+            if !self.fetching.borrow_mut().insert(id) {
+                continue;
+            }
+            let this = self.this.clone();
+            request(
+                &remote,
+                move |r| files::download(r, id),
+                move |result| {
+                    let Some(window) = this.upgrade() else { return };
+                    window.fetching.borrow_mut().remove(&id);
+                    let saved = match result {
+                        Ok((_, bytes)) => window.store.image_loaded(id, Some(&bytes)),
+                        Err(RemoteError::NotFound) => window.store.image_loaded(id, None),
+                        Err(_) => return,
+                    };
+                    if window.check(saved).is_some() {
+                        window.queue_reload();
+                    }
+                },
+            );
+        }
     }
 
     fn open_file(&self, id: Id) {
@@ -972,7 +1090,23 @@ impl Window {
 
     fn update_status(&self) {
         let pending = self.store.pending().unwrap_or_default();
-        self.status.set_label(&status_text(self.online.get(), pending));
+        self.status.set_label(&pending_text(pending));
+        let online = self.online.get();
+        let (dot, word) = online_text(online);
+        self.dot.set_label(dot);
+        self.connection.set_label(word);
+        let known = online.is_some() || !self.idle.get();
+        self.dot.set_visible(known);
+        self.connection.set_visible(known);
+        if online == Some(true) {
+            self.dot.add_css_class("success");
+        } else {
+            self.dot.remove_css_class("success");
+        }
+        let synced = self.store.synced().ok().flatten().map(|at| dates::full(&at));
+        self.synced.set_label(&synced.map_or(String::new(), |at| {
+            format!("{}: {at}", tr!("Synchronized", "Синхронизировано"))
+        }));
         self.status.set_tooltip_text((pending.errors > 0).then_some(tr!(
             "The server rejected some changes. They are kept on this computer",
             "Сервер отклонил часть изменений. Они хранятся на этом компьютере"
@@ -1262,6 +1396,7 @@ impl Window {
             }
             NoteAction::Share(id) => self.share(id),
             NoteAction::Files(id) => self.show_files(id),
+            NoteAction::PutFile(file, note) => self.put_file(file, note),
             NoteAction::Reorder => self.reload(),
             NoteAction::SettingsNotSaved(e) => self.view_not_saved(&e),
             NoteAction::Move(id) => {
@@ -1324,7 +1459,7 @@ impl Window {
 
     pub fn settings(&self) -> adw::PreferencesDialog {
         let this = self.this.clone();
-        settings::show(&self.window, move || {
+        settings::show(&self.window, Some(self.store.clone()), move || {
             if let Some(window) = this.upgrade() {
                 window.reopen();
             }
@@ -1419,6 +1554,8 @@ impl Window {
             })
             .await;
             files::forget_opened();
+            let _ = files::clear_cache(&files::cache_dir());
+            let _ = std::fs::remove_dir_all(quick::draft_dir());
             window.remote.replace(None);
             let wiped = window.check(window.store.wipe()).is_some();
             if wiped && window.window.is_visible() {

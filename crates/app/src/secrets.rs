@@ -54,6 +54,16 @@ impl TokenStore for Keyring {
         memory.clone()
     }
 
+    fn reload(&self) -> Option<Tokens> {
+        let saved = async_io::block_on(self.read());
+        let mut memory = self.memory.lock().unwrap();
+        // В хранилище может лежать старое, если последняя запись не удалась.
+        if saved.is_some() && !self.failed() {
+            *memory = saved;
+        }
+        memory.clone()
+    }
+
     fn save(&self, tokens: &Tokens) {
         *self.memory.lock().unwrap() = Some(tokens.clone());
         let secret = serde_json::json!({"access": tokens.access, "refresh": tokens.refresh});

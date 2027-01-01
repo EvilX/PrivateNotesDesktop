@@ -137,7 +137,7 @@ pub fn show(
         button.connect_clicked(move |_| {
             let Some(parent) = window.upgrade() else { return };
             let (window, reopen) = (window.clone(), reopen.clone());
-            settings::show(&parent, move || {
+            settings::show(&parent, None, move || {
                 reopen();
                 if let Some(window) = window.upgrade() {
                     window.close();

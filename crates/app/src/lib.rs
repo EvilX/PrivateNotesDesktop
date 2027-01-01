@@ -15,6 +15,8 @@ pub mod login;
 pub mod notes;
 pub mod online;
 pub mod palette;
+pub mod quick;
+pub mod schedule;
 pub mod secrets;
 pub mod settings;
 pub mod shares;

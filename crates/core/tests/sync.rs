@@ -349,9 +349,13 @@ fn offline_image_is_uploaded() {
     let by_new_id = device.store.attachment(id).unwrap().unwrap();
     assert_eq!(std::fs::read(by_new_id.path).unwrap(), PNG);
 
-    // На другом устройстве картинка доступна после синхронизации.
+    // Другое устройство скачает картинку, только когда она понадобится.
     let other = Device::new();
     other.sync(&remote);
+    assert!(!remote.calls().contains(&"download"));
+    assert!(other.store.needs_image(id).unwrap());
+    other.store.image_loaded(id, Some(PNG)).unwrap();
+    assert!(!other.store.needs_image(id).unwrap());
     let image = other.store.attachment(id).unwrap().unwrap();
     assert_eq!(std::fs::read(image.path).unwrap(), PNG);
 }
@@ -526,16 +530,48 @@ fn deleted_project_returns_with_foreign_changes() {
     assert_eq!(remote.all_notes().len(), 1);
 }
 
+/// Копии заметки нужна картинка, которую здесь ещё не открывали. Страница входа в Wi-Fi
+/// вместо неё откладывает синхронизацию.
 #[test]
-fn portal_page_instead_of_image_is_temporary() {
+fn conflict_copy_loads_missing_images() {
     let (_, remote, server, _) = shared();
     let image = remote.upload(server, "a.png", PNG).unwrap();
-    remote.set_file(&image.url, b"\n<!DOCTYPE html><html>Wi-Fi</html>");
+    remote.edit_note(server, "t", &format!("![a](attachment:{})", image.id));
     let device = Device::new();
     device.sync(&remote);
+    let note = device.store.local_note(server).unwrap().unwrap();
+    let text = device.notes()[0].1.clone();
+    device.store.save_note(note, "t", &format!("{text} мой")).unwrap();
+    remote.edit_note(server, "t", "чужой");
+    remote.set_file(&image.url, b"\n<!DOCTYPE html><html>Wi-Fi</html>");
+    let _ = private_notes_core::sync::sync_once(&device.store, &remote, "", &|| ());
+    assert_eq!(remote.all_notes().len(), 1);
     remote.set_file(&image.url, PNG);
     device.sync(&remote);
-    let file = device.path.join("files").join(image.id.to_string());
+    device.sync(&remote);
+    let copy = remote.all_notes().into_iter().find(|n| n.info.id != server).unwrap();
+    assert_eq!(copy.text, format!("![a](attachment:{}) мой", copy.attachments[0].id));
+    assert_eq!(remote.file(&copy.attachments[0].url).unwrap(), PNG);
+}
+
+/// Очистка удаляет только то, что можно скачать снова.
+#[test]
+fn cache_is_cleared() {
+    let (device, remote, _, note) = shared();
+    let store = &device.store;
+    let image = store.add_image(note, "a.png", PNG).unwrap();
+    store.save_note(note, "t", &format!("![a](attachment:{image})")).unwrap();
+    assert_eq!(store.images_size().unwrap(), 0);
+    store.clear_images().unwrap();
+    device.sync(&remote);
+    assert_eq!(store.images_size().unwrap(), PNG.len() as u64);
+
+    let server = remote.all_notes()[0].attachments[0].id;
+    let file = store.attachment(server).unwrap().unwrap().path;
+    store.clear_images().unwrap();
+    assert!(!file.exists() && store.needs_image(server).unwrap());
+    assert_eq!(store.images_size().unwrap(), 0);
+    store.image_loaded(server, Some(PNG)).unwrap();
     assert_eq!(std::fs::read(file).unwrap(), PNG);
 }
 
@@ -982,4 +1018,31 @@ fn categories_moved_into_each_other_across_projects() {
     assert!(all.iter().all(|c| c.project == away));
     assert_eq!(find("Кухня").parent, Some(find("Альфа").id));
     assert_eq!(device.store.pending().unwrap().count, 0);
+}
+
+/// Черновик быстрой заметки лежит в своей базе. В основную он попадает с вложениями,
+/// которые остались в тексте, и считается отправленным только вместе с ними.
+#[test]
+fn draft_is_imported_with_files() {
+    let (device, remote, ..) = shared();
+    let dir = tempfile::tempdir().unwrap();
+    let draft = Store::open(dir.path()).unwrap();
+    let note = draft.create_note(draft.create_project("x").unwrap(), None).unwrap();
+    let image = draft.add_image(note, "a.png", PNG).unwrap();
+    let file = draft.add_image(note, "b.pdf", b"%PDF").unwrap();
+    draft.add_image(note, "removed.pdf", b"%PDF").unwrap();
+    let text = format!("![a](attachment:{image}) [b](attachment:{file})");
+    draft.save_note(note, "быстрая", &text).unwrap();
+
+    let store = &device.store;
+    let new = store.import_note(&draft, note, device.project(), None).unwrap();
+    assert!(!store.is_sent(new).unwrap());
+    device.sync(&remote);
+    assert!(store.is_sent(new).unwrap());
+    let sent = remote.all_notes().into_iter().find(|n| n.info.title == "быстрая").unwrap();
+    let names: Vec<&str> = sent.attachments.iter().map(|a| a.filename.as_str()).collect();
+    assert_eq!(names, ["a.png", "b.pdf"]);
+    for a in &sent.attachments {
+        assert!(sent.text.contains(&a.id.to_string()), "{}", sent.text);
+    }
 }

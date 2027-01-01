@@ -45,6 +45,7 @@ fn start_with(name: &str, server: &str, fill: impl Fn(&Store)) -> Fixture {
     unsafe {
         std::env::set_var("XDG_DATA_HOME", home);
         std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
+        std::env::set_var("XDG_CACHE_HOME", home.join("cache"));
         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
     }
     assert!(app::data_dir().starts_with(home));
@@ -942,4 +943,268 @@ fn projects_remember_what_was_open() {
     let info = f.store.note(again.editor().note().unwrap()).unwrap().unwrap().info;
     assert_eq!(info.title, "лишняя");
     f.application.windows()[0].close();
+}
+
+const PICTURE: &[u8] = include_bytes!("picture.png");
+
+/// Сервер с заметками «a» и «b». Переносы файлов попадают в список.
+fn server_with_files(
+    text: &'static str,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use serde_json::json;
+    let id = |n: u8| format!("0199f000-0000-7000-8000-0000000000{n:02}");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let moved = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = moved.clone();
+    std::thread::spawn(move || {
+        while let Ok(mut request) = server.recv() {
+            let url = request.url().trim_start_matches("/api/v1").to_owned();
+            let path = url.split('?').next().unwrap().to_owned();
+            let gone = log.lock().unwrap().iter().filter(|c| c.starts_with("/a")).count();
+            // Картинка или нет, видно по тексту заметок.
+            let image = text.contains("![");
+            let size = if image { PICTURE.len() } else { 5 };
+            if path == "/x" {
+                log.lock().unwrap().push("download".into());
+                let _ = request.respond(tiny_http::Response::from_data(PICTURE));
+                continue;
+            }
+            let file = |n: u8, name: &str| {
+                json!({"id": id(n), "filename": name, "size": size,
+                "content_type": "x/y", "is_image": image, "url": "/x", "note": id(3)})
+            };
+            let files = [file(7, "one.pdf"), file(8, "two.pdf")][gone.min(2)..].to_vec();
+            let note = |n: u8, title: &str| {
+                json!({"id": id(n), "project": id(1), "category": null,
+                "title": title, "sort": 0, "version": 1,
+                "updated_at": format!("2027-01-01T1{}:00:00Z", 4 - n.min(4)), "text": text, "attachments": if n == 3 { files.clone() } else { vec![] }})
+            };
+            let page = |items: Vec<serde_json::Value>| {
+                json!({"count": items.len(), "next": null,
+                "results": items})
+            };
+            let answer = match path.as_str() {
+                "/projects" => page(vec![json!({"id": id(1), "name": "Дом", "color": "#1C71D8",
+                    "icon": "", "description": "", "sort": 1})]),
+                "/notes" => page(vec![note(3, "a"), note(4, "b")]),
+                path if path.ends_with("/categories") => json!([]),
+                path if path.starts_with("/attachments/")
+                    && *request.method() == tiny_http::Method::Get =>
+                {
+                    file(7, "one.png")
+                }
+                path if path.starts_with("/attachments/") => {
+                    let mut body = String::new();
+                    request.as_reader().read_to_string(&mut body).unwrap();
+                    log.lock().unwrap().push(format!("{path} {body}"));
+                    file(7, "one.pdf")
+                }
+                path if path.ends_with("03") => note(3, "a"),
+                path if path.ends_with("04") => note(4, "b"),
+                _ => {
+                    let missing =
+                        tiny_http::Response::from_string(r#"{"code":"not_found","detail":""}"#);
+                    let _ = request.respond(missing.with_status_code(404));
+                    continue;
+                }
+            };
+            let _ = request.respond(tiny_http::Response::from_string(answer.to_string()));
+        }
+    });
+    (base, moved)
+}
+
+fn controllers<T: IsA<gtk::EventController> + IsA<gtk::glib::Object>>(
+    widget: &gtk::Widget,
+) -> Vec<T> {
+    let all = widget.observe_controllers();
+    (0..all.n_items()).filter_map(|i| all.item(i).and_downcast::<T>()).collect()
+}
+
+/// Ближайший предок подписи `text`, у которого есть обработчик `T`.
+fn holder<T: IsA<gtk::EventController> + IsA<gtk::glib::Object>>(
+    root: &gtk::Widget,
+    text: &str,
+) -> Option<gtk::Widget> {
+    fn label(widget: &gtk::Widget, text: &str) -> Option<gtk::Widget> {
+        if widget.downcast_ref::<gtk::Label>().is_some_and(|l| l.text() == text) {
+            return Some(widget.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = label(&widget, text) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+    let mut widget = label(root, text)?;
+    while controllers::<T>(&widget).is_empty() {
+        widget = widget.parent()?;
+    }
+    Some(widget)
+}
+
+/// Бросает файл из панели на виджет. Мыши в тестах нет, поэтому сигналы подаются вручную.
+fn drop_file(window: &gtk::Widget, name: &str, target: &gtk::Widget, x: f64, y: f64) -> bool {
+    let source = holder::<gtk::DragSource>(window, name).unwrap();
+    let source = controllers::<gtk::DragSource>(&source).remove(0);
+    let content = source
+        .emit_by_name::<Option<gtk::gdk::ContentProvider>>("prepare", &[&1.0f64, &1.0f64])
+        .unwrap();
+    let value = content.value(gtk::glib::BoxedAnyObject::static_type()).unwrap();
+    let targets = controllers::<gtk::DropTarget>(target);
+    targets.iter().any(|t| {
+        let boxed = gtk::glib::BoxedValue(value.clone());
+        t.emit_by_name::<bool>("drop", &[&boxed, &x, &y])
+    })
+}
+
+/// Файл из панели бросают в текст: он встаёт туда, где указатель.
+fn drop_into_text(name: &str, markdown: bool) {
+    let (server, _) = server_with_files("one two\n");
+    let f = start_with(name, &server, |_| ());
+    let window = f.application.windows()[0].clone();
+    let editor = f.window.editor();
+    assert!(wait(Duration::from_secs(5), || editor.title() == "a"));
+    editor.set_markdown(markdown);
+    editor.show_files(true);
+    assert!(wait(Duration::from_secs(5), || shown(&f, "one.pdf")));
+    wait(Duration::from_millis(400), || false);
+    let view = editor.text_view();
+    let at = view.iter_location(&view.buffer().iter_at_offset(4));
+    let (x, y) = view.buffer_to_window_coords(
+        gtk::TextWindowType::Widget,
+        at.x() + 1,
+        at.y() + at.height() / 2,
+    );
+    let area = find::<adw::OverlaySplitView>(window.upcast_ref()).unwrap();
+    let at = gtk::graphene::Point::new(x as f32, y as f32);
+    let at = view.compute_point(&area, &at).unwrap();
+    let (x, y) = (at.x() as f64, at.y() as f64);
+    assert!(drop_file(window.upcast_ref(), "one.pdf", area.upcast_ref(), x, y));
+    editor.flush();
+    let text = f.store.note(editor.note().unwrap()).unwrap().unwrap().text;
+    let link = "[one.pdf](attachment:0199f000-0000-7000-8000-000000000007)";
+    assert_eq!(text, format!("one {link}two\n"), "{markdown}");
+    editor.set_markdown(false);
+    window.close();
+}
+
+#[gtk::test]
+fn attachment_is_dropped_into_text() {
+    drop_into_text("DropText", false);
+}
+
+#[gtk::test]
+fn attachment_is_dropped_into_markdown() {
+    drop_into_text("DropMarkdown", true);
+}
+
+/// Файл бросают на другую заметку. Если он виден в тексте, сначала вопрос.
+#[gtk::test]
+fn attachment_is_dropped_on_another_note() {
+    let (server, moved) =
+        server_with_files("[x](attachment:0199f000-0000-7000-8000-000000000008)\n");
+    let f = start_with("DropNote", &server, |_| ());
+    let window = f.application.windows()[0].clone().downcast::<adw::ApplicationWindow>().unwrap();
+    assert!(wait(Duration::from_secs(5), || f.window.editor().title() == "a"));
+    f.window.editor().show_files(true);
+    assert!(wait(Duration::from_secs(5), || shown(&f, "one.pdf")));
+    let root: &gtk::Widget = window.upcast_ref();
+    let row = |name| holder::<gtk::DropTarget>(root, name).unwrap();
+    // На свою же заметку нельзя.
+    assert!(!drop_file(root, "one.pdf", &row("a"), 5.0, 5.0));
+    assert!(drop_file(root, "one.pdf", &row("b"), 5.0, 5.0));
+    assert!(wait(Duration::from_secs(5), || moved.lock().unwrap().len() == 1));
+    let call = moved.lock().unwrap()[0].clone();
+    assert!(call.contains("00000007 ") && call.contains("000000000004"), "{call}");
+    assert!(wait(Duration::from_secs(5), || !shown(&f, "one.pdf")));
+
+    assert!(wait(Duration::from_secs(5), || shown(&f, "two.pdf")));
+    assert!(drop_file(root, "two.pdf", &row("b"), 5.0, 5.0));
+    assert!(wait(Duration::from_secs(5), || window.visible_dialog().is_some()));
+    assert_eq!(moved.lock().unwrap().len(), 1);
+    assert!(press(window.visible_dialog().unwrap().upcast_ref(), "Move"));
+    assert!(wait(Duration::from_secs(5), || moved.lock().unwrap().len() == 2));
+    window.close();
+}
+
+/// Расписание проверок выбирают в настройках, правки уходят и без него.
+#[gtk::test]
+fn schedule_is_chosen_in_settings() {
+    use private_notes::schedule;
+    let (server, _) = server_with_files("x\n");
+    let f = start_with("Schedule", &server, |_| ());
+    assert!(wait(Duration::from_secs(5), || shown(&f, "a")));
+    assert_eq!(
+        (schedule::interval(), schedule::at_start()),
+        (Some(Duration::from_secs(300)), true)
+    );
+
+    fn row<T: IsA<gtk::Widget> + IsA<adw::PreferencesRow>>(
+        widget: &gtk::Widget,
+        title: &str,
+    ) -> Option<T> {
+        if let Some(row) = widget.downcast_ref::<T>()
+            && row.upcast_ref::<adw::PreferencesRow>().title() == title
+        {
+            return Some(row.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = row(&widget, title) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+    let settings = f.window.settings();
+    wait(Duration::from_millis(200), || false);
+    let interval = row::<adw::ComboRow>(settings.upcast_ref(), "Check the Server").unwrap();
+    let at_start = row::<adw::SwitchRow>(settings.upcast_ref(), "Synchronize at Startup").unwrap();
+    assert!(interval.selected() == 1 && at_start.is_active());
+    interval.set_selected(4);
+    assert_eq!(schedule::interval(), Some(Duration::from_secs(3600)));
+    interval.set_selected(0);
+    at_start.set_active(false);
+    assert_eq!((schedule::interval(), schedule::at_start()), (None, false));
+    settings.force_close();
+    f.application.windows()[0].close();
+    schedule::set(1).unwrap();
+    schedule::set_at_start(true).unwrap();
+}
+
+/// Картинка скачивается, когда открыли заметку, и остаётся в кэше, пока его не очистят.
+#[gtk::test]
+fn images_are_downloaded_on_demand() {
+    let (server, log) =
+        server_with_files("![x](attachment:0199f000-0000-7000-8000-000000000007)\n");
+    let f = start_with("Lazy", &server, |_| ());
+    let window = f.application.windows()[0].clone();
+    let editor = f.window.editor();
+    assert!(wait(Duration::from_secs(5), || editor.title() == "a"));
+    let downloads = || log.lock().unwrap().iter().filter(|c| *c == "download").count();
+    let size = PICTURE.len() as u64;
+    assert!(wait(Duration::from_secs(5), || f.store.images_size().unwrap() == size));
+    assert!(wait(Duration::from_secs(5), || shown(&f, "Synchronized: ")));
+    let note = editor.note();
+    editor.open(None);
+    editor.open(note);
+    wait(Duration::from_millis(400), || false);
+    assert_eq!(downloads(), 1);
+
+    let settings = f.window.settings();
+    wait(Duration::from_millis(200), || false);
+    assert!(press(settings.upcast_ref(), "Clear Cache"));
+    assert_eq!(f.store.images_size().unwrap(), 0);
+    settings.force_close();
+    editor.open(None);
+    editor.open(note);
+    assert!(wait(Duration::from_secs(5), || downloads() == 2));
+    assert!(wait(Duration::from_secs(5), || f.store.images_size().unwrap() == size));
+    window.close();
 }

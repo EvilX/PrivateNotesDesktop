@@ -672,7 +672,7 @@ fn image_fits_the_window() {
     assert!(room < 500);
     assert_eq!(shown(&f), (room, (room as f64 / 2.0).round() as i32));
     let line = view.line_yrange(&f.buffer().start_iter()).1;
-    assert!((room / 2..room / 2 + 60).contains(&line), "высота строки {line}");
+    assert!((room / 2..room / 2 + 80).contains(&line), "высота строки {line}");
     window.destroy();
 }
 

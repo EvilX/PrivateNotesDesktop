@@ -4,5 +4,8 @@ fn main() -> gtk::glib::ExitCode {
         println!("private-notes {}", env!("CARGO_PKG_VERSION"));
         return gtk::glib::ExitCode::SUCCESS;
     }
+    if std::env::args().any(|arg| arg == "--quick") {
+        return private_notes::quick::run();
+    }
     private_notes::app::run()
 }
