@@ -129,6 +129,7 @@ fn address_variants() {
     assert_eq!(urls(" https://a.b/ "), ["https://a.b"]);
     assert_eq!(urls("https://a.b/config/"), ["https://a.b"]);
     assert_eq!(urls("https://a.b/config/login"), ["https://a.b"]);
+    assert_eq!(urls("https://a.b/profile/"), ["https://a.b"]);
     assert_eq!(urls("https://a.b/notes/api/v1"), ["https://a.b/notes"]);
     assert_eq!(urls("HTTP://A.b:8000"), ["http://A.b:8000"]);
     assert_eq!(urls("localhost:8000"), ["https://localhost:8000", "http://localhost:8000"]);

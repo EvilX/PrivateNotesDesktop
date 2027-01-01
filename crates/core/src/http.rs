@@ -97,7 +97,7 @@ pub fn server_urls(input: &str) -> Result<Vec<String>, LoginError> {
     };
     // Адрес могли скопировать со страницы настроек.
     let parts: Vec<&str> = rest.split('/').collect();
-    let end = parts.iter().skip(1).position(|p| *p == "config" || *p == "api");
+    let end = parts.iter().skip(1).position(|p| ["config", "profile", "api"].contains(p));
     let base = parts[..end.map_or(parts.len(), |i| i + 1)].join("/");
     let base = base.trim_end_matches('/');
     schemes
