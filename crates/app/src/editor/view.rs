@@ -6,12 +6,22 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene};
 use private_notes_core::markdown::Kind;
+use std::cell::Cell;
+use std::rc::Rc;
 
 mod imp {
     use super::*;
 
-    #[derive(Default)]
-    pub struct RichView;
+    pub struct RichView {
+        pub image_limit: Rc<Cell<i32>>,
+    }
+
+    impl Default for RichView {
+        fn default() -> Self {
+            // Пока поле не на экране, его ширина неизвестна.
+            Self { image_limit: Rc::new(Cell::new(i32::MAX)) }
+        }
+    }
 
     #[glib::object_subclass]
     impl ObjectSubclass for RichView {
@@ -21,7 +31,15 @@ mod imp {
     }
 
     impl ObjectImpl for RichView {}
-    impl WidgetImpl for RichView {}
+    impl WidgetImpl for RichView {
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            // До раскладки: при новой ширине GTK пересчитывает все строки, и картинки
+            // сразу получают нужный размер.
+            let view = self.obj();
+            self.image_limit.set((width - view.left_margin() - view.right_margin()).max(1));
+            self.parent_size_allocate(width, height, baseline);
+        }
+    }
 
     impl TextViewImpl for RichView {
         fn snapshot_layer(&self, layer: gtk::TextViewLayer, snapshot: gtk::Snapshot) {
@@ -85,6 +103,18 @@ glib::wrapper! {
 impl RichView {
     pub fn new(buffer: &gtk::TextBuffer) -> Self {
         glib::Object::builder().property("buffer", buffer).build()
+    }
+
+    /// Ширина, в которую должны помещаться картинки.
+    pub fn image_limit(&self) -> Rc<Cell<i32>> {
+        self.imp().image_limit.clone()
+    }
+
+    /// Картинка под указателем. Координаты виджета.
+    pub fn image_at(&self, x: f64, y: f64) -> Option<gtk::TextIter> {
+        let (x, y) = self.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        // iter_at_location над правой половиной картинки отвечает так же, как над левой.
+        self.iter_at_location(x, y).filter(|at| at.paintable().is_some())
     }
 
     /// Строка, по чекбоксу которой щёлкнули. Координаты виджета.

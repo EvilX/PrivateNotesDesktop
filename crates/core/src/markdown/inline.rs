@@ -1,6 +1,6 @@
 //! Текст со стилями внутри блока: нормальная форма и запись в markdown.
 
-use super::{LINE_BREAK, Span, Style};
+use super::{LINE_BREAK, Span, Style, split_alt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
@@ -306,11 +306,14 @@ fn tokens(units: &[Unit], strategy: Strategy) -> Vec<Token> {
         }
         match &units[i] {
             Unit::Image { alt, target } => {
-                let alt: String = alt
+                // Черта перед размером остаётся как есть: так её пишут и читают люди.
+                let (name, width) = split_alt(alt);
+                let size = if width.is_some() { &alt[name.len()..] } else { "" };
+                let name: String = name
                     .chars()
                     .flat_map(|c| c.is_ascii_punctuation().then_some('\\').into_iter().chain([c]))
                     .collect();
-                out.push(Token::Verbatim(format!("![{alt}]({})", url(target))));
+                out.push(Token::Verbatim(format!("![{name}{size}]({})", url(target))));
                 i += 1;
             }
             Unit::Char(_, style) if style.code => {

@@ -2,11 +2,76 @@
 
 use gtk::gdk_pixbuf::Pixbuf;
 use gtk::prelude::*;
+use gtk::subclass::prelude::*;
 use gtk::{gdk, glib};
 use private_notes_core::store::{Id, Store};
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
-const MAX_WIDTH: i32 = 640;
+/// Ширина картинки, для которой размер не выбран.
+const NATURAL_WIDTH: i32 = 640;
+/// Больше этого в памяти не держим и не показываем.
+pub const MAX_WIDTH: i32 = 800;
+
+mod imp {
+    use super::*;
+    use std::cell::OnceCell;
+
+    #[derive(Default)]
+    pub struct Picture {
+        pub image: OnceCell<gdk::Paintable>,
+        pub width: Cell<i32>,
+        pub limit: OnceCell<Rc<Cell<i32>>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Picture {
+        const NAME: &'static str = "PrivateNotesPicture";
+        type Type = super::Picture;
+        type Interfaces = (gdk::Paintable,);
+    }
+
+    impl ObjectImpl for Picture {}
+
+    impl PaintableImpl for Picture {
+        fn intrinsic_width(&self) -> i32 {
+            self.limit.get().map_or(0, |limit| self.width.get().min(limit.get()).max(1))
+        }
+
+        fn intrinsic_height(&self) -> i32 {
+            let Some(image) = self.image.get() else { return 0 };
+            let (width, height) = (image.intrinsic_width().max(1), image.intrinsic_height());
+            (self.intrinsic_width() as f64 * height as f64 / width as f64).round().max(1.0) as i32
+        }
+
+        fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
+            if let Some(image) = self.image.get() {
+                image.snapshot(snapshot, width, height);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// Картинка выбранной ширины, которая не бывает шире поля.
+    pub struct Picture(ObjectSubclass<imp::Picture>) @implements gdk::Paintable;
+}
+
+impl Picture {
+    /// `limit` — ширина поля: она меняется вместе с окном.
+    pub fn new(image: &gdk::Paintable, width: Option<u32>, limit: Rc<Cell<i32>>) -> Self {
+        let width = match width {
+            Some(width) => (width as i32).min(MAX_WIDTH),
+            None => image.intrinsic_width().min(NATURAL_WIDTH),
+        };
+        let picture: Self = glib::Object::new();
+        let imp = picture.imp();
+        imp.width.set(width);
+        let _ = (imp.image.set(image.clone()), imp.limit.set(limit));
+        picture
+    }
+}
 
 /// Картинка из адреса `attachment:<id>`. Картинки с чужих сайтов не загружаются:
 /// запрос выдал бы, что заметку открыли.

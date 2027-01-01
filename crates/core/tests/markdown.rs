@@ -188,6 +188,10 @@ fn styles() {
             vec![text("x "), Span::Image { alt: "План".into(), target: "attachment:1".into() }],
             "x ![План](attachment:1)\n",
         ),
+        (
+            vec![Span::Image { alt: "a|b|300".into(), target: "attachment:1".into() }],
+            "![a\\|b|300](attachment:1)\n",
+        ),
     ];
     for (spans, expected) in cases {
         let blocks = [block(Kind::Paragraph, spans)];
@@ -307,7 +311,7 @@ fn span() -> impl Strategy<Value = Span> {
     prop_oneof![
         8 => ("[ab* _`~\\[\\]()<>&;#!.\\-+=|1\"\u{2028}б\\\\]{1,6}", style)
             .prop_map(|(text, style)| Span::Text { text, style }),
-        1 => ("[a*\\] ]{0,4}", "[a-z:() ]{0,5}").prop_map(|(alt, target)| Span::Image { alt, target }),
+        1 => ("[a*\\] ]{0,4}(\\|[0-9x]{1,3})?", "[a-z:() ]{0,5}").prop_map(|(alt, target)| Span::Image { alt, target }),
     ]
 }
 
@@ -370,4 +374,23 @@ proptest! {
         let out = render(&reconcile(&original, edited.clone()));
         prop_assert_eq!(unnumbered(parse(&out)), unnumbered(edited), "{:?}", out);
     }
+}
+
+#[test]
+fn image_size_is_read_from_the_caption() {
+    for (alt, name, width) in [
+        ("План|300", "План", Some(300)),
+        ("План|300x200", "План", Some(300)),
+        ("|300", "", Some(300)),
+        ("a|b|40", "a|b", Some(40)),
+        ("План", "План", None),
+        ("План|0", "План|0", None),
+        ("План|12345", "План|12345", None),
+        ("План|300px", "План|300px", None),
+        ("План|", "План|", None),
+    ] {
+        assert_eq!(split_alt(alt), (name, width), "{alt}");
+    }
+    assert_eq!(with_width("План|300x200", Some(50)), "План|50");
+    assert_eq!(with_width("План|300", None), "План");
 }

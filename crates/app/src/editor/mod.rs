@@ -11,7 +11,9 @@ use adw::prelude::*;
 use buffer::RichBuffer;
 use gtk::{gdk, gio, glib};
 use private_notes_core::history::History;
-use private_notes_core::markdown::{Block, Kind, Span, Style, parse, reconcile, render};
+use private_notes_core::markdown::{
+    Block, Kind, Span, Style, parse, reconcile, render, split_alt, with_width,
+};
 use private_notes_core::store::{Error, Id, Note, Store};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -153,6 +155,8 @@ pub struct Editor {
     composing: Cell<bool>,
     timer: RefCell<Option<glib::SourceId>>,
     images: RefCell<HashMap<String, gdk::Paintable>>,
+    /// Ширина картинки в контекстном меню; 0 — исходная.
+    image_size: gio::SimpleAction,
     copied: RefCell<Option<(String, Vec<Block>)>>,
     listener: RefCell<Option<Listener>>,
     this: Weak<Editor>,
@@ -253,6 +257,11 @@ impl Editor {
             composing: Cell::new(false),
             timer: RefCell::new(None),
             images: RefCell::new(HashMap::new()),
+            image_size: gio::SimpleAction::new_stateful(
+                "size",
+                Some(glib::VariantTy::INT32),
+                &0i32.to_variant(),
+            ),
             copied: RefCell::new(None),
             listener: RefCell::new(None),
             this: this.clone(),
@@ -354,6 +363,31 @@ impl Editor {
             gesture.set_state(gtk::EventSequenceState::Claimed);
         });
         self.view.add_controller(click);
+
+        // До обработчика GTK, который открывает меню.
+        let menu = gtk::GestureClick::builder()
+            .button(gdk::BUTTON_SECONDARY)
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let this = self.this.clone();
+        menu.connect_pressed(move |_, _, x, y| {
+            let Some(editor) = this.upgrade() else { return };
+            if let Some(at) = editor.view.image_at(x, y) {
+                editor.rich.select_image(&at);
+            }
+            editor.update_menu();
+        });
+        self.view.add_controller(menu);
+        let this = self.this.clone();
+        self.image_size.connect_activate(move |_, width| {
+            let width = width.and_then(|w| w.get::<i32>()).unwrap_or(0);
+            if let Some(editor) = this.upgrade() {
+                editor.resize_image((width > 0).then_some(width as u32));
+            }
+        });
+        let actions = gio::SimpleActionGroup::new();
+        actions.add_action(&self.image_size);
+        self.view.insert_action_group("image", Some(&actions));
 
         for signal in ["copy-clipboard", "cut-clipboard"] {
             let copy = self.with(Self::remember_copied);
@@ -469,9 +503,16 @@ impl Editor {
         Some(image)
     }
 
+    /// Картинка в размере, который записан в подписи.
+    fn picture(&self, alt: &str, target: &str) -> Option<gdk::Paintable> {
+        let image = self.image(target)?;
+        let (_, width) = split_alt(alt);
+        Some(images::Picture::new(&image, width, self.view.image_limit()).upcast())
+    }
+
     fn show(&self, blocks: &[Block], cursor: i32) {
         self.loading.set(true);
-        self.rich.load(blocks, &|target| self.image(target));
+        self.rich.load(blocks, &|alt, target| self.picture(alt, target));
         let buffer = self.rich.buffer();
         buffer.place_cursor(&buffer.iter_at_offset(cursor.min(buffer.char_count())));
         self.loading.set(false);
@@ -921,6 +962,11 @@ impl Editor {
         }
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        // Меню с клавиатуры: размеры картинки нужны и в нём.
+        if key == gdk::Key::Menu || (shift && key == gdk::Key::F10) {
+            self.update_menu();
+            return false;
+        }
         let handled = match key {
             gdk::Key::Return | gdk::Key::KP_Enter if ctrl => {
                 self.rich.toggle_check(self.rich.cursor().line())
@@ -1018,8 +1064,8 @@ impl Editor {
         let inserted = bytes.and_then(images::supported).and_then(|bytes| {
             let id = self.store.add_image(note, name, &bytes).ok()?;
             let target = format!("attachment:{id}");
-            let image = self.image(&target)?;
             let alt = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+            let image = self.picture(alt, &target)?;
             if self.markdown.get() {
                 self.insert_markup(Span::Image { alt: alt.into(), target });
             } else {
@@ -1032,6 +1078,39 @@ impl Editor {
                 tr!("Could not insert the image", "Не удалось вставить картинку").into(),
             ));
         }
+    }
+
+    /// Меняет ширину выделенной картинки. `None` — исходный размер.
+    pub fn resize_image(&self, width: Option<u32>) {
+        let Some((alt, target)) = self.rich.selected_image() else { return };
+        let new = with_width(&alt, width);
+        // Файл мог ещё не загрузиться: размер у заглушки не поменять на глаз.
+        let Some(image) = self.picture(&new, &target).filter(|_| new != alt) else { return };
+        self.rich.insert_image(&new, &target, image);
+        let mut at = self.rich.cursor();
+        at.backward_char();
+        self.rich.select_image(&at);
+    }
+
+    /// Добавляет в контекстное меню размеры, если выделена картинка.
+    pub fn update_menu(&self) {
+        let Some((alt, _)) = self.rich.selected_image() else {
+            return self.view.set_extra_menu(None::<&gio::MenuModel>);
+        };
+        let width = split_alt(&alt).1.unwrap_or(0) as i32;
+        self.image_size.set_state(&width.to_variant());
+        let sizes = gio::Menu::new();
+        for (label, width) in [
+            (tr!("Small", "Маленькая"), 200),
+            (tr!("Medium", "Средняя"), 400),
+            (tr!("Full Width", "Во всю ширину"), images::MAX_WIDTH),
+            (tr!("Original Size", "Исходный размер"), 0),
+        ] {
+            sizes.append(Some(label), Some(&format!("image.size({width})")));
+        }
+        let menu = gio::Menu::new();
+        menu.append_section(Some(tr!("Image Size", "Размер картинки")), &sizes);
+        self.view.set_extra_menu(Some(&menu));
     }
 
     pub(crate) fn attach_files(&self) {
@@ -1055,7 +1134,7 @@ impl Editor {
     /// Возвращает `true`, если вставлена ссылка.
     fn insert_one(&self, id: Id, filename: &str, after_link: bool) -> bool {
         let target = format!("attachment:{id}");
-        let image = self.image(&target);
+        let image = self.picture(filename, &target);
         let link = image.is_none();
         let apart = link && after_link;
         let span = if image.is_some() {
@@ -1077,7 +1156,7 @@ impl Editor {
                 spans.insert(0, Span::Text { text: " ".into(), style: Style::default() });
             }
             let block = Block { kind: Kind::Paragraph, spans, source: None };
-            self.rich.insert_blocks(&[block], &|_| None);
+            self.rich.insert_blocks(&[block], &|_, _| None);
         }
         link
     }
@@ -1135,7 +1214,7 @@ impl Editor {
         }
         let copied = self.copied.borrow();
         if let Some((_, blocks)) = copied.as_ref().filter(|(copied, _)| own && copied == text) {
-            self.rich.insert_blocks(blocks, &|target| self.image(target));
+            self.rich.insert_blocks(blocks, &|alt, target| self.picture(alt, target));
             return;
         }
         let buffer = self.rich.buffer();

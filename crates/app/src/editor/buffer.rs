@@ -7,7 +7,7 @@
 use crate::palette;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use private_notes_core::markdown::{Block, Kind, Span, Style};
+use private_notes_core::markdown::{Block, Kind, Span, Style, split_alt};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -17,7 +17,8 @@ pub const MARGIN: i32 = 16;
 pub const INDENT: i32 = 28;
 const GREY: gdk::RGBA = gdk::RGBA::new(0.5, 0.5, 0.5, 0.15);
 
-pub type Images<'a> = &'a dyn Fn(&str) -> Option<gdk::Paintable>;
+/// Картинка по подписи, в которой записан размер, и адресу.
+pub type Images<'a> = &'a dyn Fn(&str, &str) -> Option<gdk::Paintable>;
 
 pub fn new_buffer() -> gtk::TextBuffer {
     // Своя отмена: встроенная не помнит тегов.
@@ -241,7 +242,7 @@ fn insert_span(buffer: &gtk::TextBuffer, at: &mut gtk::TextIter, span: &Span, im
             style_tags(buffer, style)
         }
         Span::Image { alt, target } => {
-            buffer.insert_paintable(at, &images(target).unwrap_or_else(|| placeholder(alt)));
+            buffer.insert_paintable(at, &images(alt, target).unwrap_or_else(|| placeholder(alt)));
             vec![tag(buffer, &image_name(alt, target))]
         }
     };
@@ -255,6 +256,7 @@ fn insert_span(buffer: &gtk::TextBuffer, at: &mut gtk::TextIter, span: &Span, im
 
 /// Картинка ещё не загружена: рамка с подписью.
 fn placeholder(alt: &str) -> gdk::Paintable {
+    let (alt, _) = split_alt(alt);
     let (width, height) = (240.0, 48.0);
     let snapshot = gtk::Snapshot::new();
     let bounds = gtk::graphene::Rect::new(0.0, 0.0, width, height);
@@ -722,7 +724,7 @@ impl RichBuffer {
                         let start = self.cursor().offset();
                         let span = Span::Text { text: url.into(), style: Style::default() };
                         let name = line_tag(&self.cursor());
-                        insert_span(&self.buffer, &mut self.cursor(), &span, &|_| None);
+                        insert_span(&self.buffer, &mut self.cursor(), &span, &|_, _| None);
                         set_line_tag(&self.buffer, &self.cursor(), name.as_deref());
                         (self.buffer.iter_at_offset(start), self.cursor())
                     }
@@ -778,10 +780,30 @@ impl RichBuffer {
             }
             let name = line_tag(&self.cursor());
             let span = Span::Image { alt: alt.into(), target: target.into() };
-            insert_span(&self.buffer, &mut self.cursor(), &span, &|_| Some(paintable.clone()));
+            insert_span(&self.buffer, &mut self.cursor(), &span, &|_, _| Some(paintable.clone()));
             self.ensure_last_line();
             set_line_tag(&self.buffer, &self.cursor(), name.as_deref());
         });
+    }
+
+    /// Выделяет картинку, по которой щёлкнули.
+    pub fn select_image(&self, at: &gtk::TextIter) -> bool {
+        let found = names(&at.tags()).any(|n| n.starts_with("p:"));
+        if found {
+            let mut end = *at;
+            end.forward_char();
+            self.buffer.select_range(at, &end);
+        }
+        found
+    }
+
+    /// Подпись и адрес картинки, если выделена только она.
+    pub fn selected_image(&self) -> Option<(String, String)> {
+        let (start, end) = self.buffer.selection_bounds()?;
+        match read_spans(&start, &end).as_slice() {
+            [Span::Image { alt, target }] => Some((alt.clone(), target.clone())),
+            _ => None,
+        }
     }
 
     /// Перенос строки внутри абзаца.

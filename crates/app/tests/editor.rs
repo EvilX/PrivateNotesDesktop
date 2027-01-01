@@ -28,7 +28,7 @@ fn buffer_roundtrip() {
     let buffer = new_buffer();
     for source in [SAMPLE, "", "a", "```\na\n```\n\n```\nb\n```\n", "-\n- a\n-\n", "#\n"] {
         let blocks = bare(parse(source));
-        load(&buffer, &blocks, &|_| None);
+        load(&buffer, &blocks, &|_, _| None);
         assert_eq!(read(&buffer), blocks, "{source:?}");
     }
 }
@@ -589,4 +589,104 @@ fn files_are_inserted_at_the_cursor() {
         f.editor.insert_files(&files);
         assert_eq!(f.saved(), format!("до {links}после\n"), "{markdown}");
     }
+}
+
+fn picture(width: i32, height: i32) -> Vec<u8> {
+    let bytes = gtk::glib::Bytes::from_owned(vec![200u8; (width * height * 4) as usize]);
+    let format = gtk::gdk::MemoryFormat::R8g8b8a8;
+    let texture = gtk::gdk::MemoryTexture::new(width, height, format, &bytes, width as usize * 4);
+    texture.save_to_png_bytes().to_vec()
+}
+
+/// Заметка с одной картинкой 1000×500 и её место в тексте.
+fn with_picture(size: &str) -> (Fixture, String, gtk::TextIter) {
+    let f = Fixture::new("");
+    let id = f.store.add_image(f.note, "a.png", &picture(1000, 500)).unwrap();
+    f.editor.open(None);
+    f.store.save_note(f.note, "t", &format!("до ![План{size}](attachment:{id}) после\n")).unwrap();
+    f.editor.open(Some(f.note));
+    let at = f.buffer().iter_at_offset(3);
+    (f, format!("attachment:{id}"), at)
+}
+
+fn shown(f: &Fixture) -> (i32, i32) {
+    let image = f.buffer().iter_at_offset(3).paintable().unwrap();
+    (image.intrinsic_width(), image.intrinsic_height())
+}
+
+#[gtk::test]
+fn image_size_comes_from_the_caption() {
+    for (size, expected) in
+        [("", (640, 320)), ("|300", (300, 150)), ("|300x9", (300, 150)), ("|5000", (800, 400))]
+    {
+        assert_eq!(shown(&with_picture(size).0), expected, "{size}");
+    }
+}
+
+#[gtk::test]
+fn image_size_is_changed_and_undone() {
+    let (f, target, at) = with_picture("");
+    f.editor.resize_image(Some(200));
+    assert_eq!(f.saved(), format!("до ![План]({target}) после\n"), "картинка не выделена");
+    assert!(f.rich().select_image(&at));
+    f.editor.resize_image(Some(200));
+    assert_eq!(f.saved(), format!("до ![План|200]({target}) после\n"));
+    assert_eq!(shown(&f), (200, 100));
+    f.editor.resize_image(Some(400));
+    assert_eq!(f.saved(), format!("до ![План|400]({target}) после\n"), "выделение осталось");
+    f.editor.undo();
+    assert_eq!(f.saved(), format!("до ![План|200]({target}) после\n"));
+    assert_eq!(shown(&f), (200, 100));
+    f.rich().select_image(&f.buffer().iter_at_offset(3));
+    f.editor.resize_image(None);
+    assert_eq!(f.saved(), format!("до ![План]({target}) после\n"));
+    assert_eq!(shown(&f), (640, 320));
+}
+
+#[gtk::test]
+fn sizes_are_in_the_menu_of_an_image_only() {
+    let (f, target, at) = with_picture("|200");
+    let view = find_view(f.editor.widget()).unwrap();
+    f.editor.update_menu();
+    assert!(view.extra_menu().is_none());
+    f.rich().select_image(&at);
+    f.editor.update_menu();
+    assert!(view.extra_menu().is_some());
+    view.activate_action("image.size", Some(&400i32.to_variant())).unwrap();
+    assert_eq!(f.saved(), format!("до ![План|400]({target}) после\n"));
+}
+
+/// Картинка не шире поля и подстраивается под окно.
+#[gtk::test]
+fn image_fits_the_window() {
+    let (f, _, _) = with_picture("|800");
+    let window = gtk::Window::builder().default_width(1000).default_height(600).build();
+    window.set_child(Some(f.editor.widget()));
+    window.present();
+    wait(300);
+    assert_eq!(shown(&f), (800, 400));
+    window.set_default_size(500, 600);
+    wait(500);
+    let view = find_view(f.editor.widget()).unwrap();
+    let room = view.width() - view.left_margin() - view.right_margin();
+    assert!(room < 500);
+    assert_eq!(shown(&f), (room, (room as f64 / 2.0).round() as i32));
+    let line = view.line_yrange(&f.buffer().start_iter()).1;
+    assert!((room / 2..room / 2 + 60).contains(&line), "высота строки {line}");
+    window.destroy();
+}
+
+/// Поле с оформленным текстом.
+fn find_view(widget: &gtk::Widget) -> Option<gtk::TextView> {
+    if let Some(view) = widget.downcast_ref::<gtk::TextView>() {
+        return Some(view.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(view) = find_view(&current) {
+            return Some(view);
+        }
+        child = current.next_sibling();
+    }
+    None
 }
