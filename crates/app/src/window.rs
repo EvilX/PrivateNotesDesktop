@@ -1048,7 +1048,6 @@ impl Window {
             .application_icon(APP_ID)
             .version(env!("CARGO_PKG_VERSION"))
             .website("https://github.com/EvilX/PrivateNotesDesktop")
-            .comments(format!("{}\n{}", self.account.email, self.account.server))
             .build()
             .present(Some(&self.window));
     }
