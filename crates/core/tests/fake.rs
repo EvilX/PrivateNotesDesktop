@@ -4,12 +4,7 @@ use common::FakeRemote;
 use private_notes_core::remote::{NoteFields, Remote, RemoteError};
 
 fn fields(project: uuid::Uuid, text: &str) -> NoteFields {
-    NoteFields {
-        project,
-        category: None,
-        title: "t".into(),
-        text: text.into(),
-    }
+    NoteFields { project, category: None, title: "t".into(), text: text.into() }
 }
 
 #[test]
@@ -17,9 +12,7 @@ fn stale_version_conflicts() {
     let remote = FakeRemote::new();
     let project = remote.add_project("Дом");
     let note = remote.create_note(&fields(project, "a")).unwrap();
-    let updated = remote
-        .update_note(note.info.id, 1, &fields(project, "b"))
-        .unwrap();
+    let updated = remote.update_note(note.info.id, 1, &fields(project, "b")).unwrap();
     assert_eq!(updated.info.version, 2);
     let stale = remote.update_note(note.info.id, 1, &fields(project, "c"));
     assert_eq!(stale.unwrap_err(), RemoteError::VersionConflict);

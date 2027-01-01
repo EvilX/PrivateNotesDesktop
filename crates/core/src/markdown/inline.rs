@@ -85,11 +85,9 @@ fn stacks(units: &[Unit]) -> Vec<Stack> {
             continue;
         };
         let mut stack: Stack = match result.last() {
-            Some(previous) if same_segment(i - 1, i) => previous
-                .iter()
-                .take_while(|(mark, _)| has(style, *mark))
-                .copied()
-                .collect(),
+            Some(previous) if same_segment(i - 1, i) => {
+                previous.iter().take_while(|(mark, _)| has(style, *mark)).copied().collect()
+            }
             _ => Vec::new(),
         };
         let mut opened: Vec<Mark> = MARKS
@@ -116,25 +114,13 @@ fn units(spans: &[Span], single_line: bool) -> Vec<Unit> {
                 Unit::Char(c, style.clone())
             })),
             Span::Image { alt, target } => units.push(Unit::Image {
-                alt: alt
-                    .replace(|c: char| c.is_whitespace() || c == '\0', " ")
-                    .trim()
-                    .to_owned(),
-                target: target
-                    .replace(|c: char| c.is_control(), "")
-                    .trim()
-                    .to_owned(),
+                alt: alt.replace(|c: char| c.is_whitespace() || c == '\0', " ").trim().to_owned(),
+                target: target.replace(|c: char| c.is_control(), "").trim().to_owned(),
             }),
         }
     }
     for unit in &mut units {
-        if let Unit::Char(
-            _,
-            Style {
-                link: Some(link), ..
-            },
-        ) = unit
-        {
+        if let Unit::Char(_, Style { link: Some(link), .. }) = unit {
             *link = link.replace(|c: char| c.is_control(), "").trim().to_owned();
         }
     }
@@ -161,11 +147,7 @@ fn units(spans: &[Span], single_line: bool) -> Vec<Unit> {
 fn trim_links(units: &mut [Unit]) {
     let order: Vec<usize> = (0..units.len()).chain((0..units.len()).rev()).collect();
     for (step, i) in order.into_iter().enumerate() {
-        let outer = if step < units.len() {
-            i.checked_sub(1)
-        } else {
-            Some(i + 1)
-        };
+        let outer = if step < units.len() { i.checked_sub(1) } else { Some(i + 1) };
         let outer = outer.and_then(|j| units.get(j)).and_then(Unit::style);
         let same = outer.is_some_and(|s| Some(&s.link) == units[i].style().map(|s| &s.link));
         if units[i].space()
@@ -188,16 +170,12 @@ fn trim_marks(units: &mut [Unit]) {
             }
             let at_edge = |entry: &(Mark, usize)| {
                 let open_at = |j: Option<usize>| {
-                    j.and_then(|j| stacks.get(j))
-                        .is_some_and(|s| s.contains(entry))
+                    j.and_then(|j| stacks.get(j)).is_some_and(|s| s.contains(entry))
                 };
                 !open_at(i.checked_sub(1)) || !open_at(Some(i + 1))
             };
-            let edges: Vec<Mark> = stacks[i]
-                .iter()
-                .filter(|e| at_edge(e))
-                .map(|(mark, _)| *mark)
-                .collect();
+            let edges: Vec<Mark> =
+                stacks[i].iter().filter(|e| at_edge(e)).map(|(mark, _)| *mark).collect();
             if let Unit::Char(_, style) = &mut units[i] {
                 for mark in edges {
                     unset(style, mark);
@@ -225,10 +203,7 @@ pub fn normalize(spans: &[Span], single_line: bool) -> Vec<Span> {
             Unit::Image { alt, target } => out.push(Span::Image { alt, target }),
             Unit::Char(c, style) => match out.last_mut() {
                 Some(Span::Text { text, style: last }) if *last == style => text.push(c),
-                _ => out.push(Span::Text {
-                    text: c.to_string(),
-                    style,
-                }),
+                _ => out.push(Span::Text { text: c.to_string(), style }),
             },
         }
     }
@@ -245,22 +220,10 @@ pub struct Strategy {
 }
 
 pub const STRATEGIES: [Strategy; 4] = [
-    Strategy {
-        escape_all: false,
-        isolate: false,
-    },
-    Strategy {
-        escape_all: false,
-        isolate: true,
-    },
-    Strategy {
-        escape_all: true,
-        isolate: false,
-    },
-    Strategy {
-        escape_all: true,
-        isolate: true,
-    },
+    Strategy { escape_all: false, isolate: false },
+    Strategy { escape_all: false, isolate: true },
+    Strategy { escape_all: true, isolate: false },
+    Strategy { escape_all: true, isolate: true },
 ];
 
 #[derive(Debug)]
@@ -308,10 +271,7 @@ fn tokens(units: &[Unit], strategy: Strategy) -> Vec<Token> {
     while i < units.len() {
         let next_link = units[i].style().and_then(|s| s.link.as_ref());
         let keep = if link == next_link {
-            open.iter()
-                .zip(&stacks[i])
-                .take_while(|(a, b)| (a.0, a.1) == **b)
-                .count()
+            open.iter().zip(&stacks[i]).take_while(|(a, b)| (a.0, a.1) == **b).count()
         } else {
             0
         };
@@ -332,11 +292,7 @@ fn tokens(units: &[Unit], strategy: Strategy) -> Vec<Token> {
                 "~~".to_owned()
             } else {
                 // Рядом стоящие маркеры из одного символа слились бы.
-                let parent = open
-                    .iter()
-                    .rev()
-                    .find(|o| o.0 != Mark::Strike)
-                    .map(|o| &o.2);
+                let parent = open.iter().rev().find(|o| o.0 != Mark::Strike).map(|o| &o.2);
                 let neighbour = match out.last() {
                     Some(Token::Mark(m)) if !m.starts_with('~') => Some(m),
                     _ => None,
@@ -352,12 +308,7 @@ fn tokens(units: &[Unit], strategy: Strategy) -> Vec<Token> {
             Unit::Image { alt, target } => {
                 let alt: String = alt
                     .chars()
-                    .flat_map(|c| {
-                        c.is_ascii_punctuation()
-                            .then_some('\\')
-                            .into_iter()
-                            .chain([c])
-                    })
+                    .flat_map(|c| c.is_ascii_punctuation().then_some('\\').into_iter().chain([c]))
                     .collect();
                 out.push(Token::Verbatim(format!("![{alt}]({})", url(target))));
                 i += 1;

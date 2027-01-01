@@ -90,10 +90,7 @@ pub fn server_urls(input: &str) -> Result<Vec<String>, LoginError> {
     };
     // Адрес могли скопировать со страницы настроек.
     let parts: Vec<&str> = rest.split('/').collect();
-    let end = parts
-        .iter()
-        .skip(1)
-        .position(|p| *p == "config" || *p == "api");
+    let end = parts.iter().skip(1).position(|p| *p == "config" || *p == "api");
     let base = parts[..end.map_or(parts.len(), |i| i + 1)].join("/");
     let base = base.trim_end_matches('/');
     schemes
@@ -101,11 +98,7 @@ pub fn server_urls(input: &str) -> Result<Vec<String>, LoginError> {
         .map(|scheme| {
             let url = format!("{scheme}://{base}");
             let valid = !base.contains(['@', '?', '#', ' ']) && host(&url).is_some();
-            if valid {
-                Ok(url)
-            } else {
-                Err(LoginError::BadAddress)
-            }
+            if valid { Ok(url) } else { Err(LoginError::BadAddress) }
         })
         .collect()
 }
@@ -116,11 +109,7 @@ fn agent(lang: &str) -> Agent {
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(60)))
         // Сертификаты системы: у своего сервера часто свой центр сертификации.
-        .tls_config(
-            TlsConfig::builder()
-                .root_certs(RootCerts::PlatformVerifier)
-                .build(),
-        )
+        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
         .user_agent(concat!("private-notes-gnome/", env!("CARGO_PKG_VERSION")))
         .middleware({
             let lang = lang.to_owned();
@@ -197,11 +186,7 @@ fn check(response: Result<Response<Body>, ureq::Error>, limit: u64) -> Result<Ve
         // Прокси отклоняет большой файл сам, и повтор не поможет.
         if status == 413 {
             let detail = "413 Payload Too Large".to_owned();
-            return Err(RemoteError::Rejected {
-                code: "file_too_large".into(),
-                detail,
-            }
-            .into());
+            return Err(RemoteError::Rejected { code: "file_too_large".into(), detail }.into());
         }
         return Err(RemoteError::Offline.into());
     };
@@ -209,10 +194,7 @@ fn check(response: Result<Response<Body>, ureq::Error>, limit: u64) -> Result<Ve
         (401, _) => return Err(Failure::Unauthorized(error.code.clone(), error.message())),
         (404, "not_found") => RemoteError::NotFound,
         (409, "version_conflict") => RemoteError::VersionConflict,
-        _ => RemoteError::Rejected {
-            code: error.code.clone(),
-            detail: error.message(),
-        },
+        _ => RemoteError::Rejected { code: error.code.clone(), detail: error.message() },
     }))
 }
 
@@ -268,14 +250,7 @@ pub fn login(
             Ok(body) => {
                 let session: LoggedIn = decode(&body).map_err(|_| LoginError::NotAServer)?;
                 let User { id, email } = session.user;
-                Ok((
-                    base,
-                    Session {
-                        user_id: id,
-                        email,
-                        tokens: session.tokens,
-                    },
-                ))
+                Ok((base, Session { user_id: id, email, tokens: session.tokens }))
             }
             Err(Failure::Unauthorized(code, detail))
             | Err(Failure::Other(RemoteError::Rejected { code, detail })) => {
@@ -307,24 +282,14 @@ pub struct HttpRemote {
 impl HttpRemote {
     pub fn new(base: String, tokens: Arc<dyn TokenStore>, lang: String) -> Self {
         let current = tokens.load();
-        HttpRemote {
-            base,
-            agent: agent(&lang),
-            store: tokens,
-            tokens: Mutex::new(current),
-        }
+        HttpRemote { base, agent: agent(&lang), store: tokens, tokens: Mutex::new(current) }
     }
 
     /// Отзывает сессию на сервере, если он доступен, и забывает токены.
     pub fn logout(&self) {
         if let Some(tokens) = self.tokens.lock().unwrap().take() {
             let body = json!({"refresh": tokens.refresh});
-            let _ = self.send(
-                "POST",
-                "/auth/logout",
-                &Payload::Json(&body),
-                Some(&tokens.access),
-            );
+            let _ = self.send("POST", "/auth/logout", &Payload::Json(&body), Some(&tokens.access));
         }
         self.store.clear();
     }
@@ -336,9 +301,8 @@ impl HttpRemote {
         payload: &Payload,
         access: Option<&str>,
     ) -> Result<Vec<u8>, Failure> {
-        let mut request = ureq::http::Request::builder()
-            .method(method)
-            .uri(format!("{}{API}{path}", self.base));
+        let mut request =
+            ureq::http::Request::builder().method(method).uri(format!("{}{API}{path}", self.base));
         if let Some(access) = access {
             request = request.header("Authorization", format!("Bearer {access}"));
         }
@@ -351,10 +315,7 @@ impl HttpRemote {
             Payload::Multipart { boundary, body } => {
                 timeout = Some(FILE_TIMEOUT);
                 request
-                    .header(
-                        "Content-Type",
-                        format!("multipart/form-data; boundary={boundary}"),
-                    )
+                    .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
                     .body(body.to_vec())
             }
         };
@@ -362,11 +323,8 @@ impl HttpRemote {
         let response = match (payload, timeout) {
             (Payload::None, _) => self.agent.run(request.map(|_| ())),
             (_, Some(timeout)) => {
-                let request = self
-                    .agent
-                    .configure_request(request)
-                    .timeout_global(Some(timeout))
-                    .build();
+                let request =
+                    self.agent.configure_request(request).timeout_global(Some(timeout)).build();
                 self.agent.run(request)
             }
             _ => self.agent.run(request),
@@ -400,12 +358,7 @@ impl HttpRemote {
     }
 
     fn call(&self, method: &str, path: &str, payload: Payload) -> Result<Vec<u8>, RemoteError> {
-        let access = self
-            .tokens
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|t| t.access.clone());
+        let access = self.tokens.lock().unwrap().as_ref().map(|t| t.access.clone());
         let mut access = access.ok_or(RemoteError::SessionExpired)?;
         for attempt in 0..2 {
             match self.send(method, path, &payload, Some(&access)) {
@@ -438,11 +391,7 @@ impl HttpRemote {
     fn delete(&self, path: &str) -> Result<(), RemoteError> {
         let body = self.call("DELETE", path, Payload::None)?;
         // Сервер отвечает 204 без тела; страницу мог прислать только портал Wi-Fi.
-        if body.is_empty() {
-            Ok(())
-        } else {
-            Err(RemoteError::Offline)
-        }
+        if body.is_empty() { Ok(()) } else { Err(RemoteError::Offline) }
     }
 
     /// Полный список. Если страницы не сошлись с `count`, список менялся во время
@@ -501,8 +450,7 @@ impl Remote for HttpRemote {
     }
 
     fn update_project(&self, id: ServerId, p: &Project) -> Result<(), RemoteError> {
-        self.json("PATCH", &format!("/projects/{id}"), project_json(p))
-            .map(|_: RProject| ())
+        self.json("PATCH", &format!("/projects/{id}"), project_json(p)).map(|_: RProject| ())
     }
 
     fn delete_project(&self, id: ServerId) -> Result<(), RemoteError> {
@@ -531,10 +479,7 @@ impl Remote for HttpRemote {
             }
         }
         let mut out = Vec::new();
-        flatten(
-            self.get(&format!("/projects/{project}/categories"))?,
-            &mut out,
-        );
+        flatten(self.get(&format!("/projects/{project}/categories"))?, &mut out);
         Ok(out)
     }
 
@@ -544,11 +489,7 @@ impl Remote for HttpRemote {
         parent: Option<ServerId>,
         c: &Category,
     ) -> Result<RCategory, RemoteError> {
-        self.json(
-            "POST",
-            &format!("/projects/{project}/categories"),
-            category_json(parent, c),
-        )
+        self.json("POST", &format!("/projects/{project}/categories"), category_json(parent, c))
     }
 
     fn update_category(
@@ -557,12 +498,8 @@ impl Remote for HttpRemote {
         parent: Option<ServerId>,
         c: &Category,
     ) -> Result<(), RemoteError> {
-        self.json(
-            "PATCH",
-            &format!("/categories/{id}"),
-            category_json(parent, c),
-        )
-        .map(|_: RCategory| ())
+        self.json("PATCH", &format!("/categories/{id}"), category_json(parent, c))
+            .map(|_: RCategory| ())
     }
 
     fn delete_category(&self, id: ServerId) -> Result<(), RemoteError> {
@@ -612,10 +549,7 @@ impl Remote for HttpRemote {
         .into_bytes();
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let payload = Payload::Multipart {
-            boundary: &boundary,
-            body: &body,
-        };
+        let payload = Payload::Multipart { boundary: &boundary, body: &body };
         decode(&self.call("POST", &format!("/notes/{note}/attachments"), payload)?)
     }
 

@@ -28,24 +28,13 @@ fn nodes<'a>(events: &mut OffsetIter<'a>) -> Vec<Node<'a>> {
     for (event, range) in events {
         let node = match event {
             Event::Start(_) => {
-                stack.push(Node {
-                    event,
-                    range,
-                    children: Vec::new(),
-                });
+                stack.push(Node { event, range, children: Vec::new() });
                 continue;
             }
             Event::End(_) => stack.pop().expect("у каждого End есть Start"),
-            _ => Node {
-                event,
-                range,
-                children: Vec::new(),
-            },
+            _ => Node { event, range, children: Vec::new() },
         };
-        stack
-            .last_mut()
-            .map_or(&mut roots, |parent| &mut parent.children)
-            .push(node);
+        stack.last_mut().map_or(&mut roots, |parent| &mut parent.children).push(node);
     }
     roots
 }
@@ -55,18 +44,12 @@ fn line_start(text: &str, at: usize) -> usize {
 }
 
 fn push(out: &mut Vec<Span>, text: &str, style: Style) {
-    if let Some(Span::Text {
-        text: last,
-        style: last_style,
-    }) = out.last_mut()
+    if let Some(Span::Text { text: last, style: last_style }) = out.last_mut()
         && *last_style == style
     {
         last.push_str(text);
     } else if !text.is_empty() {
-        out.push(Span::Text {
-            text: text.to_owned(),
-            style,
-        });
+        out.push(Span::Text { text: text.to_owned(), style });
     }
 }
 
@@ -81,22 +64,12 @@ fn inline(nodes: &[Node], style: &Style, out: &mut Vec<Span>) -> Option<()> {
                 return None;
             }
             Event::Text(text) => push(out, text, style.clone()),
-            Event::Code(text) => push(
-                out,
-                text,
-                Style {
-                    code: true,
-                    ..style.clone()
-                },
-            ),
+            Event::Code(text) => push(out, text, Style { code: true, ..style.clone() }),
             Event::SoftBreak => push(out, " ", style.clone()),
             Event::HardBreak => push(out, LINE_BREAK.encode_utf8(&mut [0; 4]), style.clone()),
-            Event::Start(Tag::Image {
-                link_type: LinkType::Inline,
-                dest_url,
-                title,
-                ..
-            }) if title.is_empty() && *style == Style::default() => {
+            Event::Start(Tag::Image { link_type: LinkType::Inline, dest_url, title, .. })
+                if title.is_empty() && *style == Style::default() =>
+            {
                 let mut spans = Vec::new();
                 inline(&node.children, style, &mut spans)?;
                 let alt = match spans.as_slice() {
@@ -106,10 +79,7 @@ fn inline(nodes: &[Node], style: &Style, out: &mut Vec<Span>) -> Option<()> {
                     }
                     _ => return None,
                 };
-                out.push(Span::Image {
-                    alt,
-                    target: dest_url.to_string(),
-                });
+                out.push(Span::Image { alt, target: dest_url.to_string() });
             }
             Event::Start(tag) => {
                 let mut inner = style.clone();
@@ -117,12 +87,7 @@ fn inline(nodes: &[Node], style: &Style, out: &mut Vec<Span>) -> Option<()> {
                     Tag::Strong => inner.bold = true,
                     Tag::Emphasis => inner.italic = true,
                     Tag::Strikethrough => inner.strike = true,
-                    Tag::Link {
-                        link_type,
-                        dest_url,
-                        title,
-                        ..
-                    } if title.is_empty() => {
+                    Tag::Link { link_type, dest_url, title, .. } if title.is_empty() => {
                         inner.link = Some(match link_type {
                             LinkType::Inline | LinkType::Autolink => dest_url.to_string(),
                             LinkType::Email => format!("mailto:{dest_url}"),
@@ -159,25 +124,11 @@ fn list(text: &str, node: &Node, level: u8, out: &mut Vec<Piece>) -> Option<()> 
             .count();
         let nested = &children[children.len() - lists..];
         children = &children[..children.len() - lists];
-        if let [
-            Node {
-                event: Event::Start(Tag::Paragraph),
-                children: inner,
-                ..
-            },
-        ] = children
-        {
+        if let [Node { event: Event::Start(Tag::Paragraph), children: inner, .. }] = children {
             children = inner;
         }
         let mut checked = None;
-        if let [
-            Node {
-                event: Event::TaskListMarker(value),
-                ..
-            },
-            rest @ ..,
-        ] = children
-        {
+        if let [Node { event: Event::TaskListMarker(value), .. }, rest @ ..] = children {
             checked = Some(*value);
             children = rest;
         }
@@ -187,11 +138,7 @@ fn list(text: &str, node: &Node, level: u8, out: &mut Vec<Piece>) -> Option<()> 
         }
         out.push(Piece {
             start,
-            kind: Kind::Item {
-                level,
-                number: first.map(|n| n + index as u64),
-                checked,
-            },
+            kind: Kind::Item { level, number: first.map(|n| n + index as u64), checked },
             spans: spans(children)?,
         });
         for node in nested {
@@ -234,23 +181,12 @@ fn pieces(text: &str, node: &Node) -> Option<Vec<Piece>> {
                 let Event::Start(Tag::Paragraph) = child.event else {
                     return None;
                 };
-                let start = if out.is_empty() {
-                    start
-                } else {
-                    line_start(text, child.range.start)
-                };
-                out.push(Piece {
-                    start,
-                    kind: Kind::Quote,
-                    spans: spans(&child.children)?,
-                });
+                let start =
+                    if out.is_empty() { start } else { line_start(text, child.range.start) };
+                out.push(Piece { start, kind: Kind::Quote, spans: spans(&child.children)? });
             }
             if out.is_empty() {
-                out.push(Piece {
-                    start,
-                    kind: Kind::Quote,
-                    spans: Vec::new(),
-                });
+                out.push(Piece { start, kind: Kind::Quote, spans: Vec::new() });
             }
             Some(out)
         }
@@ -265,11 +201,7 @@ fn pieces(text: &str, node: &Node) -> Option<Vec<Piece>> {
 
 fn raw(text: &str, start: usize, end: usize) -> Piece {
     let text = text[start..end].replace("\r\n", "\n");
-    Piece {
-        start,
-        kind: Kind::Raw,
-        spans: plain_spans(text.trim_end().to_owned()),
-    }
+    Piece { start, kind: Kind::Raw, spans: plain_spans(text.trim_end().to_owned()) }
 }
 
 /// Непустой текст между блоками, например определения ссылок.
@@ -283,11 +215,8 @@ fn gap(text: &str, from: usize, to: usize, out: &mut Vec<Piece>) {
 pub fn parse(text: &str) -> Vec<Block> {
     let mut events = Parser::new_ext(text, options()).into_offset_iter();
     // Определения ссылок парсер не выдаёт событиями, но терять их нельзя.
-    let definitions: Vec<Range<usize>> = events
-        .reference_definitions()
-        .iter()
-        .map(|(_, def)| def.span.clone())
-        .collect();
+    let definitions: Vec<Range<usize>> =
+        events.reference_definitions().iter().map(|(_, def)| def.span.clone()).collect();
     let roots = nodes(&mut events);
 
     let mut out: Vec<Piece> = Vec::new();
@@ -295,9 +224,8 @@ pub fn parse(text: &str) -> Vec<Block> {
     for node in &roots {
         let start = line_start(text, node.range.start).max(end);
         gap(text, end, start, &mut out);
-        let hides_definition = definitions
-            .iter()
-            .any(|d| node.range.start <= d.start && d.start < node.range.end);
+        let hides_definition =
+            definitions.iter().any(|d| node.range.start <= d.start && d.start < node.range.end);
         end = node.range.end.max(start);
         match pieces(text, node) {
             Some(list) if !hides_definition && list.iter().all(|p| p.start >= start) => {
@@ -308,11 +236,7 @@ pub fn parse(text: &str) -> Vec<Block> {
     }
     gap(text, end, text.len(), &mut out);
     if out.is_empty() && !text.is_empty() {
-        out.push(Piece {
-            start: 0,
-            kind: Kind::Paragraph,
-            spans: Vec::new(),
-        });
+        out.push(Piece { start: 0, kind: Kind::Paragraph, spans: Vec::new() });
     }
 
     let starts: Vec<usize> = out.iter().map(|p| p.start).chain([text.len()]).collect();
@@ -320,15 +244,8 @@ pub fn parse(text: &str) -> Vec<Block> {
         .enumerate()
         .map(|(index, piece)| {
             let from = if index == 0 { 0 } else { starts[index] };
-            let source = Source {
-                text: text[from..starts[index + 1]].to_owned(),
-                index,
-            };
-            Block {
-                kind: piece.kind,
-                spans: piece.spans,
-                source: Some(source),
-            }
+            let source = Source { text: text[from..starts[index + 1]].to_owned(), index };
+            Block { kind: piece.kind, spans: piece.spans, source: Some(source) }
         })
         .collect()
 }

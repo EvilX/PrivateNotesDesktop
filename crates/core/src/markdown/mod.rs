@@ -120,23 +120,12 @@ pub fn normalize(blocks: Vec<Block>) -> Vec<Block> {
 }
 
 fn plain_spans(text: String) -> Vec<Span> {
-    if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![Span::Text {
-            text,
-            style: Style::default(),
-        }]
-    }
+    if text.is_empty() { Vec::new() } else { vec![Span::Text { text, style: Style::default() }] }
 }
 
 /// Возвращает исходник блокам, которые не изменились.
 pub fn reconcile(original: &[Block], mut edited: Vec<Block>) -> Vec<Block> {
-    let prefix = original
-        .iter()
-        .zip(&edited)
-        .take_while(|(a, b)| a == b)
-        .count();
+    let prefix = original.iter().zip(&edited).take_while(|(a, b)| a == b).count();
     let suffix = original[prefix..]
         .iter()
         .rev()

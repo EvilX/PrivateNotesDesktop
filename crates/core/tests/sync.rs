@@ -22,11 +22,7 @@ impl Device {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data");
         let store = Store::open(&path).unwrap();
-        Device {
-            _dir: dir,
-            path,
-            store,
-        }
+        Device { _dir: dir, path, store }
     }
 
     fn sync(&self, remote: &FakeRemote) {
@@ -116,10 +112,7 @@ fn edit_during_push_survives() {
     device.store.save_note(note, "t", "первый").unwrap();
     let path = device.path.clone();
     remote.on_next("update_note", move |_| {
-        Store::open(&path)
-            .unwrap()
-            .save_note(note, "t", "второй")
-            .unwrap();
+        Store::open(&path).unwrap().save_note(note, "t", "второй").unwrap();
     });
     device.sync(&remote);
     device.sync(&remote);
@@ -161,17 +154,10 @@ fn conflict_keeps_both() {
 #[test]
 fn conflict_title_fits_the_limit() {
     let (device, remote, server, note) = shared();
-    device
-        .store
-        .save_note(note, &"я".repeat(500), "мой")
-        .unwrap();
+    device.store.save_note(note, &"я".repeat(500), "мой").unwrap();
     remote.edit_note(server, "t", "чужой");
     device.sync(&remote);
-    let (title, _) = device
-        .notes()
-        .into_iter()
-        .find(|(_, text)| text == "мой")
-        .unwrap();
+    let (title, _) = device.notes().into_iter().find(|(_, text)| text == "мой").unwrap();
     assert_eq!(title.chars().count(), 500);
     assert!(title.ends_with(" (конфликт)"));
 }
@@ -189,18 +175,12 @@ fn same_content_no_copy() {
 #[test]
 fn move_and_remote_text_merge() {
     let (device, remote, server, note) = shared();
-    let category = device
-        .store
-        .create_category(device.project(), None, "Кухня")
-        .unwrap();
+    let category = device.store.create_category(device.project(), None, "Кухня").unwrap();
     device.store.move_note(note, Some(category)).unwrap();
     remote.edit_note(server, "t", "чужой");
     device.sync(&remote);
     assert_eq!(device.notes(), [pair("t", "чужой")]);
-    assert_eq!(
-        device.store.note(note).unwrap().unwrap().info.category,
-        Some(category)
-    );
+    assert_eq!(device.store.note(note).unwrap().unwrap().info.category, Some(category));
     let on_server = remote.note(server).unwrap();
     assert_eq!(on_server.text, "чужой");
     assert_eq!(on_server.info.category, Some(remote.all_categories()[0].id));
@@ -227,10 +207,7 @@ fn edited_here_project_deleted_there_recreated() {
     remote.add_note(project, None, "лишняя", "");
     let device = Device::new();
     device.sync(&remote);
-    device
-        .store
-        .save_note(device.note_id("t"), "t", "мой")
-        .unwrap();
+    device.store.save_note(device.note_id("t"), "t", "мой").unwrap();
     remote.remove_project(project);
 
     device.sync(&remote);
@@ -238,11 +215,7 @@ fn edited_here_project_deleted_there_recreated() {
 
     assert_eq!(device.notes(), [pair("t", "мой")]);
     assert_eq!(remote.all_projects().len(), 1);
-    let names: Vec<_> = remote
-        .all_categories()
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
+    let names: Vec<_> = remote.all_categories().into_iter().map(|c| c.name).collect();
     assert_eq!(names, ["Кухня", "Техника"]);
     assert_eq!(remote.all_notes().len(), 1);
     assert_eq!(device.store.pending().unwrap().count, 0);
@@ -256,18 +229,12 @@ fn edited_here_category_deleted_there_recreated() {
     remote.add_note(project, Some(category), "t", "старый");
     let device = Device::new();
     device.sync(&remote);
-    device
-        .store
-        .save_note(device.note_id("t"), "t", "мой")
-        .unwrap();
+    device.store.save_note(device.note_id("t"), "t", "мой").unwrap();
     remote.delete_category(category).unwrap();
     device.sync(&remote);
     device.sync(&remote);
     assert_eq!(device.notes(), [pair("t", "мой")]);
-    assert_eq!(
-        remote.all_notes()[0].info.category,
-        Some(remote.all_categories()[0].id)
-    );
+    assert_eq!(remote.all_notes()[0].info.category, Some(remote.all_categories()[0].id));
     assert_eq!(device.store.pending().unwrap().count, 0);
 }
 
@@ -373,10 +340,7 @@ fn oversized_note_does_not_block_others() {
 fn offline_image_is_uploaded() {
     let (device, remote, server, note) = shared();
     let image = device.store.add_image(note, "a.png", PNG).unwrap();
-    device
-        .store
-        .save_note(note, "t", &format!("![a](attachment:{image})"))
-        .unwrap();
+    device.store.save_note(note, "t", &format!("![a](attachment:{image})")).unwrap();
     device.sync(&remote);
     let on_server = remote.note(server).unwrap();
     let id = on_server.attachments[0].id;
@@ -397,21 +361,10 @@ fn image_in_new_note_is_uploaded() {
     let (device, remote, ..) = shared();
     let note = device.store.create_note(device.project(), None).unwrap();
     let image = device.store.add_image(note, "a.png", PNG).unwrap();
-    device
-        .store
-        .save_note(note, "n", &format!("![a](attachment:{image})"))
-        .unwrap();
+    device.store.save_note(note, "n", &format!("![a](attachment:{image})")).unwrap();
     device.sync(&remote);
-    let on_server = remote
-        .all_notes()
-        .into_iter()
-        .find(|n| n.info.title == "n")
-        .unwrap();
-    assert!(
-        on_server
-            .text
-            .contains(&on_server.attachments[0].id.to_string())
-    );
+    let on_server = remote.all_notes().into_iter().find(|n| n.info.title == "n").unwrap();
+    assert!(on_server.text.contains(&on_server.attachments[0].id.to_string()));
     assert_eq!(device.store.pending().unwrap().count, 0);
 }
 
@@ -419,19 +372,13 @@ fn image_in_new_note_is_uploaded() {
 fn storage_failure_does_not_block_others() {
     let (device, remote, _, note) = shared();
     let image = device.store.add_image(note, "a.png", PNG).unwrap();
-    device
-        .store
-        .save_note(note, "t", &format!("![a](attachment:{image})"))
-        .unwrap();
+    device.store.save_note(note, "t", &format!("![a](attachment:{image})")).unwrap();
     let other = device.store.create_note(device.project(), None).unwrap();
     device.store.save_note(other, "b", "b").unwrap();
     for _ in 0..2 {
         remote.fail_next(
             "upload",
-            RemoteError::Rejected {
-                code: "storage_unavailable".into(),
-                detail: "x".into(),
-            },
+            RemoteError::Rejected { code: "storage_unavailable".into(), detail: "x".into() },
         );
     }
     device.sync(&remote);
@@ -445,29 +392,16 @@ fn storage_failure_does_not_block_others() {
 fn conflict_copy_keeps_images() {
     let (device, remote, server, note) = shared();
     let image = device.store.add_image(note, "a.png", PNG).unwrap();
-    device
-        .store
-        .save_note(note, "t", &format!("![a](attachment:{image})"))
-        .unwrap();
+    device.store.save_note(note, "t", &format!("![a](attachment:{image})")).unwrap();
     device.sync(&remote);
     let text = device.notes()[0].1.clone();
-    device
-        .store
-        .save_note(note, "t", &format!("{text} мой"))
-        .unwrap();
+    device.store.save_note(note, "t", &format!("{text} мой")).unwrap();
     remote.edit_note(server, "t", "чужой");
     device.sync(&remote);
     device.sync(&remote);
-    let copy = remote
-        .all_notes()
-        .into_iter()
-        .find(|n| n.info.id != server)
-        .unwrap();
+    let copy = remote.all_notes().into_iter().find(|n| n.info.id != server).unwrap();
     assert_eq!(copy.attachments.len(), 1);
-    assert_eq!(
-        copy.text,
-        format!("![a](attachment:{}) мой", copy.attachments[0].id)
-    );
+    assert_eq!(copy.text, format!("![a](attachment:{}) мой", copy.attachments[0].id));
     assert_eq!(remote.file(&copy.attachments[0].url).unwrap(), PNG);
 }
 
@@ -475,23 +409,14 @@ fn conflict_copy_keeps_images() {
 fn recreated_note_keeps_images() {
     let (device, remote, server, note) = shared();
     let image = device.store.add_image(note, "a.png", PNG).unwrap();
-    device
-        .store
-        .save_note(note, "t", &format!("![a](attachment:{image})"))
-        .unwrap();
+    device.store.save_note(note, "t", &format!("![a](attachment:{image})")).unwrap();
     device.sync(&remote);
     let text = device.notes()[0].1.clone();
-    device
-        .store
-        .save_note(note, "t", &format!("{text} мой"))
-        .unwrap();
+    device.store.save_note(note, "t", &format!("{text} мой")).unwrap();
     remote.remove_note(server);
     device.sync(&remote);
     let new = &remote.all_notes()[0];
-    assert_eq!(
-        new.text,
-        format!("![a](attachment:{}) мой", new.attachments[0].id)
-    );
+    assert_eq!(new.text, format!("![a](attachment:{}) мой", new.attachments[0].id));
 }
 
 #[test]
@@ -500,10 +425,7 @@ fn trailing_space_in_title_is_not_yanked_while_typing() {
     device.store.save_note(note, "купить ", "x").unwrap();
     device.sync(&remote);
     device.sync(&remote);
-    assert_eq!(
-        device.store.note(note).unwrap().unwrap().info.title,
-        "купить "
-    );
+    assert_eq!(device.store.note(note).unwrap().unwrap().info.title, "купить ");
     assert_eq!(device.store.pending().unwrap().count, 0);
 }
 
@@ -516,16 +438,10 @@ fn notes_appear_while_syncing() {
     }
     let device = Device::new();
     let calls = Cell::new(0);
-    sync_once(&device.store, &remote, SUFFIX, &|| {
-        calls.set(calls.get() + 1)
-    })
-    .unwrap();
+    sync_once(&device.store, &remote, SUFFIX, &|| calls.set(calls.get() + 1)).unwrap();
     assert!(calls.get() >= 4);
     calls.set(0);
-    sync_once(&device.store, &remote, SUFFIX, &|| {
-        calls.set(calls.get() + 1)
-    })
-    .unwrap();
+    sync_once(&device.store, &remote, SUFFIX, &|| calls.set(calls.get() + 1)).unwrap();
     assert_eq!(calls.get(), 0);
 }
 
@@ -536,15 +452,10 @@ fn editor_save_after_remote_update_keeps_both() {
     let (device, remote, server, note) = shared();
     remote.edit_note(server, "t", "чужой");
     device.sync(&remote);
-    let saved = device
-        .store
-        .save_edited(note, ("t", "старый"), ("t", "старый мой"), SUFFIX)
-        .unwrap();
+    let saved =
+        device.store.save_edited(note, ("t", "старый"), ("t", "старый мой"), SUFFIX).unwrap();
     assert_ne!(saved, note);
-    assert_eq!(
-        device.notes(),
-        [pair("t", "чужой"), pair("t (конфликт)", "старый мой")]
-    );
+    assert_eq!(device.notes(), [pair("t", "чужой"), pair("t (конфликт)", "старый мой")]);
 }
 
 #[test]
@@ -552,15 +463,10 @@ fn editor_save_after_deletion_creates_a_note() {
     let (device, remote, server, note) = shared();
     remote.remove_note(server);
     device.sync(&remote);
-    let saved = device
-        .store
-        .save_edited(note, ("t", "старый"), ("t", "мой"), SUFFIX);
+    let saved = device.store.save_edited(note, ("t", "старый"), ("t", "мой"), SUFFIX);
     // Проект заметки уже не узнать, его называет редактор.
     assert!(saved.is_err());
-    let id = device
-        .store
-        .restore_note(device.project(), None, "t", "мой")
-        .unwrap();
+    let id = device.store.restore_note(device.project(), None, "t", "мой").unwrap();
     assert_eq!(device.store.note(id).unwrap().unwrap().text, "мой");
 }
 
@@ -572,10 +478,7 @@ fn editor_save_after_image_upload_is_not_a_conflict() {
     device.store.save_note(note, "t", &opened).unwrap();
     device.sync(&remote);
     let typed = format!("{opened} ещё");
-    let saved = device
-        .store
-        .save_edited(note, ("t", &opened), ("t", &typed), SUFFIX)
-        .unwrap();
+    let saved = device.store.save_edited(note, ("t", &opened), ("t", &typed), SUFFIX).unwrap();
     assert_eq!(saved, note);
     assert_eq!(device.notes().len(), 1);
     assert!(!device.notes()[0].1.contains(&image.to_string()));

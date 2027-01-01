@@ -43,10 +43,7 @@ fn saving_missing_or_deleted_note_is_an_error() {
     let id = store.create_note(project, None).unwrap();
     store.delete_note(id).unwrap();
     assert!(store.note(id).unwrap().is_none());
-    assert!(matches!(
-        store.save_note(id, "a", "b"),
-        Err(Error::NotFound)
-    ));
+    assert!(matches!(store.save_note(id, "a", "b"), Err(Error::NotFound)));
 }
 
 #[test]
@@ -57,10 +54,7 @@ fn fourth_level_category_is_rejected() {
     for name in ["1", "2", "3"] {
         parent = Some(store.create_category(project, parent, name).unwrap());
     }
-    assert!(matches!(
-        store.create_category(project, parent, "4"),
-        Err(Error::TooDeep)
-    ));
+    assert!(matches!(store.create_category(project, parent, "4"), Err(Error::TooDeep)));
 }
 
 #[test]
@@ -68,9 +62,7 @@ fn delete_category_hides_nested_notes() {
     let (_dir, store) = open();
     let project = store.create_project("Дом").unwrap();
     let outer = store.create_category(project, None, "Кухня").unwrap();
-    let inner = store
-        .create_category(project, Some(outer), "Техника")
-        .unwrap();
+    let inner = store.create_category(project, Some(outer), "Техника").unwrap();
     store.create_note(project, Some(inner)).unwrap();
     let kept = store.create_note(project, None).unwrap();
 
@@ -96,20 +88,13 @@ fn note_filters() {
     let (_dir, store) = open();
     let project = store.create_project("Дом").unwrap();
     let outer = store.create_category(project, None, "Кухня").unwrap();
-    let inner = store
-        .create_category(project, Some(outer), "Техника")
-        .unwrap();
+    let inner = store.create_category(project, Some(outer), "Техника").unwrap();
     let free = store.create_note(project, None).unwrap();
     let in_outer = store.create_note(project, Some(outer)).unwrap();
     store.create_note(project, Some(inner)).unwrap();
 
     let ids = |filter| -> Vec<_> {
-        store
-            .notes(project, filter)
-            .unwrap()
-            .into_iter()
-            .map(|n| n.id)
-            .collect()
+        store.notes(project, filter).unwrap().into_iter().map(|n| n.id).collect()
     };
     assert_eq!(ids(NoteFilter::All).len(), 3);
     assert_eq!(ids(NoteFilter::Uncategorized), [free]);
@@ -126,12 +111,7 @@ fn projects_are_sorted_by_name_ignoring_case() {
     for name in ["ёлка", "Яма", "дом", "Ель"] {
         store.create_project(name).unwrap();
     }
-    let names: Vec<_> = store
-        .projects()
-        .unwrap()
-        .into_iter()
-        .map(|p| p.name)
-        .collect();
+    let names: Vec<_> = store.projects().unwrap().into_iter().map(|p| p.name).collect();
     assert_eq!(names, ["дом", "ёлка", "Ель", "Яма"]);
 }
 
@@ -151,13 +131,8 @@ fn image_is_stored_as_a_file() {
 #[test]
 fn files_are_private() {
     let (dir, _store) = open();
-    let mode = |path: &str| {
-        std::fs::metadata(dir.path().join(path))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777
-    };
+    let mode =
+        |path: &str| std::fs::metadata(dir.path().join(path)).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode("data"), 0o700);
     assert_eq!(mode("data/files"), 0o700);
     assert_eq!(mode("data/notes.db"), 0o600);
@@ -180,19 +155,12 @@ fn wipe_removes_everything() {
     store.set_meta("email", Some("me@example.com")).unwrap();
     let project = store.create_project("Дом").unwrap();
     let note = store.create_note(project, None).unwrap();
-    store
-        .add_image(note, "a.png", b"\x89PNG\r\n\x1a\n")
-        .unwrap();
+    store.add_image(note, "a.png", b"\x89PNG\r\n\x1a\n").unwrap();
 
     store.wipe().unwrap();
 
     assert_eq!(store.meta("email").unwrap(), None);
     assert!(store.projects().unwrap().is_empty());
     assert_eq!(store.pending().unwrap().count, 0);
-    assert_eq!(
-        std::fs::read_dir(dir.path().join("data/files"))
-            .unwrap()
-            .count(),
-        0
-    );
+    assert_eq!(std::fs::read_dir(dir.path().join("data/files")).unwrap().count(), 0);
 }

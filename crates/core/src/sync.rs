@@ -4,6 +4,7 @@
 use crate::remote::{RNote, Remote, RemoteError, ServerId};
 use crate::store::{self, Id, Store, Table};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -32,36 +33,12 @@ enum Refusal {
     Later,
 }
 
-/// Отделяет отказ по объекту от причин прервать цикл.
-fn split<T>(
-    result: std::result::Result<T, RemoteError>,
-) -> Result<std::result::Result<T, Refusal>> {
-    Ok(Err(match result {
-        Ok(value) => return Ok(Ok(value)),
-        Err(RemoteError::Offline) => return Err(SyncError::Offline),
-        Err(RemoteError::RetryAfter(delay)) => return Err(SyncError::RetryAfter(delay)),
-        Err(RemoteError::SessionExpired) => return Err(SyncError::SessionExpired),
-        Err(RemoteError::NotFound) => Refusal::NotFound,
-        Err(RemoteError::VersionConflict) => Refusal::Conflict,
-        Err(RemoteError::Rejected { code, .. })
-            if code == "server_error" || code == "storage_unavailable" =>
-        {
-            Refusal::Later
-        }
-        Err(RemoteError::Rejected { detail, .. }) => Refusal::Rejected(detail),
-    }))
-}
-
-/// Для чтения: любой отказ прерывает цикл, чтобы не принять неполные данные.
-fn require<T>(result: std::result::Result<T, RemoteError>) -> Result<T> {
-    split(result)?.map_err(|_| SyncError::Offline)
-}
-
 struct Cycle<'a> {
     store: &'a Store,
     remote: &'a dyn Remote,
     suffix: &'a str,
     on_change: &'a dyn Fn(),
+    stop: &'a AtomicBool,
 }
 
 /// `conflict_suffix` добавляется к заголовку копии при конфликте. `on_change`
@@ -72,18 +49,53 @@ pub fn sync_once(
     conflict_suffix: &str,
     on_change: &dyn Fn(),
 ) -> Result<()> {
-    let cycle = Cycle {
-        store,
-        remote,
-        suffix: conflict_suffix,
-        on_change,
-    };
+    sync_until(store, remote, conflict_suffix, on_change, &AtomicBool::new(false))
+}
+
+/// То же, но после `stop` ответы сервера больше не применяются.
+pub(crate) fn sync_until(
+    store: &Store,
+    remote: &dyn Remote,
+    conflict_suffix: &str,
+    on_change: &dyn Fn(),
+    stop: &AtomicBool,
+) -> Result<()> {
+    let cycle = Cycle { store, remote, suffix: conflict_suffix, on_change, stop };
     cycle.push()?;
     cycle.pull()?;
     cycle.push()
 }
 
 impl Cycle<'_> {
+    /// Отделяет отказ по объекту от причин прервать цикл.
+    fn split<T>(
+        &self,
+        result: std::result::Result<T, RemoteError>,
+    ) -> Result<std::result::Result<T, Refusal>> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(SyncError::Offline);
+        }
+        Ok(Err(match result {
+            Ok(value) => return Ok(Ok(value)),
+            Err(RemoteError::Offline) => return Err(SyncError::Offline),
+            Err(RemoteError::RetryAfter(delay)) => return Err(SyncError::RetryAfter(delay)),
+            Err(RemoteError::SessionExpired) => return Err(SyncError::SessionExpired),
+            Err(RemoteError::NotFound) => Refusal::NotFound,
+            Err(RemoteError::VersionConflict) => Refusal::Conflict,
+            Err(RemoteError::Rejected { code, .. })
+                if code == "server_error" || code == "storage_unavailable" =>
+            {
+                Refusal::Later
+            }
+            Err(RemoteError::Rejected { detail, .. }) => Refusal::Rejected(detail),
+        }))
+    }
+
+    /// Для чтения: любой отказ прерывает цикл, чтобы не принять неполные данные.
+    fn require<T>(&self, result: std::result::Result<T, RemoteError>) -> Result<T> {
+        self.split(result)?.map_err(|_| SyncError::Offline)
+    }
+
     fn push(&self) -> Result<()> {
         self.push_projects()?;
         self.push_categories()?;
@@ -101,9 +113,9 @@ impl Cycle<'_> {
         for item in self.store.projects_to_send()? {
             let id = item.project.id;
             let result = match item.server_id {
-                None => split(self.remote.create_project(&item.project))?.map(|p| p.id),
+                None => self.split(self.remote.create_project(&item.project))?.map(|p| p.id),
                 Some(server) => {
-                    split(self.remote.update_project(server, &item.project))?.map(|()| server)
+                    self.split(self.remote.update_project(server, &item.project))?.map(|()| server)
                 }
             };
             self.finish(Table::Project, id, item.rev, result)?;
@@ -118,11 +130,12 @@ impl Cycle<'_> {
             let c = &item.category;
             seen.insert(c.id);
             let result = match item.server_id {
-                None => split(self.remote.create_category(item.project, item.parent, c))?
+                None => self
+                    .split(self.remote.create_category(item.project, item.parent, c))?
                     .map(|created| created.id),
-                Some(server) => {
-                    split(self.remote.update_category(server, item.parent, c))?.map(|()| server)
-                }
+                Some(server) => self
+                    .split(self.remote.update_category(server, item.parent, c))?
+                    .map(|()| server),
             };
             self.finish(Table::Category, c.id, item.rev, result)?;
         }
@@ -153,11 +166,11 @@ impl Cycle<'_> {
                 return Ok(());
             };
             let result = match note.server_id {
-                None => split(self.remote.create_note(&note.fields))?,
+                None => self.split(self.remote.create_note(&note.fields))?,
                 Some(server) => match self.push_images(id, server)? {
                     Ok(true) => continue, // в тексте новые адреса
                     Ok(false) => {
-                        split(self.remote.update_note(server, note.version, &note.fields))?
+                        self.split(self.remote.update_note(server, note.version, &note.fields))?
                     }
                     Err(refusal) => Err(refusal),
                 },
@@ -175,7 +188,7 @@ impl Cycle<'_> {
                     let Some(server) = note.server_id else {
                         return Ok(());
                     };
-                    match split(self.remote.note(server))? {
+                    match self.split(self.remote.note(server))? {
                         Ok(remote) => {
                             self.apply(&remote)?;
                         }
@@ -209,7 +222,7 @@ impl Cycle<'_> {
     ) -> Result<std::result::Result<bool, Refusal>> {
         let images = self.store.images_to_send(note)?;
         for image in &images {
-            match split(self.remote.upload(server, &image.filename, &image.bytes))? {
+            match self.split(self.remote.upload(server, &image.filename, &image.bytes))? {
                 Ok(sent) => self.store.image_sent(image.id, sent.id)?,
                 Err(refusal) => return Ok(Err(refusal)),
             }
@@ -222,16 +235,16 @@ impl Cycle<'_> {
             let result = match server {
                 None => Ok(()),
                 Some(server) => match table {
-                    Table::Project => split(self.remote.delete_project(server))?,
-                    Table::Category => split(self.remote.delete_category(server))?,
-                    Table::Note => match split(self.remote.note(server))? {
+                    Table::Project => self.split(self.remote.delete_project(server))?,
+                    Table::Category => self.split(self.remote.delete_category(server))?,
+                    Table::Note => match self.split(self.remote.note(server))? {
                         // Сервер удаляет без проверки версии, поэтому её проверяем мы.
                         Ok(remote) if remote.info.version > version => {
                             self.store.undelete(id)?;
                             self.apply(&remote)?;
                             continue;
                         }
-                        Ok(_) => split(self.remote.delete_note(server))?,
+                        Ok(_) => self.split(self.remote.delete_note(server))?,
                         Err(refusal) => Err(refusal),
                     },
                 },
@@ -247,13 +260,13 @@ impl Cycle<'_> {
     }
 
     fn pull(&self) -> Result<()> {
-        let projects = require(self.remote.projects())?;
+        let projects = self.require(self.remote.projects())?;
         let alive: HashSet<ServerId> = projects.iter().map(|p| p.id).collect();
         for project in &projects {
             self.changed(self.store.apply_project(project)?);
         }
         for server in self.store.server_projects()? {
-            if !alive.contains(&server) && !require(self.remote.project_exists(server))? {
+            if !alive.contains(&server) && !self.require(self.remote.project_exists(server))? {
                 self.store.project_gone(server)?;
                 (self.on_change)();
             }
@@ -261,7 +274,7 @@ impl Cycle<'_> {
 
         let mut categories: HashMap<ServerId, HashSet<ServerId>> = HashMap::new();
         for project in &projects {
-            let list = match split(self.remote.categories(project.id))? {
+            let list = match self.split(self.remote.categories(project.id))? {
                 Ok(list) => list,
                 Err(Refusal::NotFound) => continue, // удалён только что
                 Err(_) => return Err(SyncError::Offline),
@@ -282,7 +295,7 @@ impl Cycle<'_> {
     }
 
     fn pull_notes(&self) -> Result<()> {
-        let notes = require(self.remote.notes())?;
+        let notes = self.require(self.remote.notes())?;
         let local: HashMap<ServerId, (u32, bool)> = self
             .store
             .versions()?
@@ -296,7 +309,7 @@ impl Cycle<'_> {
                 Some((version, false)) => info.version > *version,
             };
             if fresh {
-                match split(self.remote.note(info.id))? {
+                match self.split(self.remote.note(info.id))? {
                     Ok(note) => self.apply(&note)?,
                     Err(Refusal::NotFound) => {}
                     Err(_) => return Err(SyncError::Offline),
@@ -305,7 +318,7 @@ impl Cycle<'_> {
         }
         let alive: HashSet<ServerId> = notes.iter().map(|n| n.id).collect();
         for server in local.keys().filter(|id| !alive.contains(id)) {
-            match split(self.remote.note(*server))? {
+            match self.split(self.remote.note(*server))? {
                 Err(Refusal::NotFound) => {
                     self.store.note_gone(*server)?;
                     (self.on_change)();
@@ -315,7 +328,7 @@ impl Cycle<'_> {
             }
         }
         for server in self.store.notes_without_images()? {
-            if let Ok(note) = split(self.remote.note(server))? {
+            if let Ok(note) = self.split(self.remote.note(server))? {
                 self.load_images(&note)?;
             }
         }
@@ -335,7 +348,7 @@ impl Cycle<'_> {
             if !self.store.needs_image(image.id)? {
                 continue;
             }
-            match split(self.remote.download(&image.url))? {
+            match self.split(self.remote.download(&image.url))? {
                 Ok(bytes) => self.store.image_loaded(image.id, Some(&bytes))?,
                 Err(Refusal::NotFound) => self.store.image_loaded(image.id, None)?,
                 Err(_) => continue,

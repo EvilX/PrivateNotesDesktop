@@ -3,27 +3,17 @@ use private_notes_core::markdown::*;
 use proptest::prelude::*;
 
 fn text(text: &str) -> Span {
-    Span::Text {
-        text: text.into(),
-        style: Style::default(),
-    }
+    Span::Text { text: text.into(), style: Style::default() }
 }
 
 fn styled(text: &str, change: impl Fn(&mut Style)) -> Span {
     let mut style = Style::default();
     change(&mut style);
-    Span::Text {
-        text: text.into(),
-        style,
-    }
+    Span::Text { text: text.into(), style }
 }
 
 fn block(kind: Kind, spans: Vec<Span>) -> Block {
-    Block {
-        kind,
-        spans,
-        source: None,
-    }
+    Block { kind, spans, source: None }
 }
 
 fn paragraph(t: &str) -> Block {
@@ -31,14 +21,7 @@ fn paragraph(t: &str) -> Block {
 }
 
 fn item(level: u8, number: Option<u64>, checked: Option<bool>, t: &str) -> Block {
-    block(
-        Kind::Item {
-            level,
-            number,
-            checked,
-        },
-        vec![text(t)],
-    )
+    block(Kind::Item { level, number, checked }, vec![text(t)])
 }
 
 #[test]
@@ -83,12 +66,7 @@ fn kinds() {
             item(1, Some(2), None, "c"),
             item(0, None, Some(true), "d"),
             item(0, None, Some(false), "e"),
-            block(
-                Kind::Code {
-                    lang: "rust".into()
-                },
-                vec![text("x\n\ny")]
-            ),
+            block(Kind::Code { lang: "rust".into() }, vec![text("x\n\ny")]),
             block(Kind::Raw, vec![text("|x|\n|-|")]),
         ]
     );
@@ -116,41 +94,24 @@ fn inexpressible_blocks_are_raw() {
 fn edit_changes_only_its_block() {
     let source = "Title\n===\n\n* a\n* b\n\n|x|\n|-|\n";
     let original = parse(source);
-    let mut edited: Vec<_> = original
-        .iter()
-        .map(|b| Block {
-            source: None,
-            ..b.clone()
-        })
-        .collect();
+    let mut edited: Vec<_> = original.iter().map(|b| Block { source: None, ..b.clone() }).collect();
     edited[1].spans = vec![text("c")];
-    assert_eq!(
-        render(&reconcile(&original, edited)),
-        "Title\n===\n\n- c\n* b\n\n|x|\n|-|\n"
-    );
+    assert_eq!(render(&reconcile(&original, edited)), "Title\n===\n\n- c\n* b\n\n|x|\n|-|\n");
 }
 
 #[test]
 fn removing_a_block_does_not_join_its_neighbours() {
     let original = parse("a\n# b\nc\n");
     let edited = vec![paragraph("a"), paragraph("c")];
-    assert_eq!(
-        parse(&render(&reconcile(&original, edited))),
-        [paragraph("a"), paragraph("c")]
-    );
+    assert_eq!(parse(&render(&reconcile(&original, edited))), [paragraph("a"), paragraph("c")]);
 }
 
 #[test]
 fn nested_item_stays_nested_after_parent_edit() {
     let original = parse("1.  a\n    - b\n\n10. c\n    - d\n");
     for changed in 0..original.len() {
-        let mut edited: Vec<_> = original
-            .iter()
-            .map(|b| Block {
-                source: None,
-                ..b.clone()
-            })
-            .collect();
+        let mut edited: Vec<_> =
+            original.iter().map(|b| Block { source: None, ..b.clone() }).collect();
         edited[changed].spans = vec![text("new")];
         let text = render(&reconcile(&original, edited.clone()));
         assert_eq!(parse(&text), edited, "{text:?}");
@@ -188,15 +149,9 @@ fn typed_specials_stay_text() {
         "snake_case_name",
         "x!",
     ] {
-        for kind in [
-            Kind::Paragraph,
-            Kind::Quote,
-            Kind::Item {
-                level: 0,
-                number: None,
-                checked: None,
-            },
-        ] {
+        for kind in
+            [Kind::Paragraph, Kind::Quote, Kind::Item { level: 0, number: None, checked: None }]
+        {
             let blocks = vec![block(kind, vec![text(typed)])];
             let out = render(&blocks);
             assert_eq!(parse(&out), blocks, "{typed:?} -> {out:?}");
@@ -206,13 +161,8 @@ fn typed_specials_stay_text() {
 
 #[test]
 fn plain_text_is_not_over_escaped() {
-    for typed in [
-        "snake_case_name",
-        "a & b",
-        "5 > 3",
-        "Привет, мир!",
-        "a - b (c) #1 50% ~ x",
-    ] {
+    for typed in ["snake_case_name", "a & b", "5 > 3", "Привет, мир!", "a - b (c) #1 50% ~ x"]
+    {
         assert_eq!(render(&[paragraph(typed)]), format!("{typed}\n"));
     }
 }
@@ -233,18 +183,9 @@ fn styles() {
         ),
         (vec![styled("a", |s| s.strike = true)], "~~a~~\n"),
         (vec![styled("a`b", |s| s.code = true)], "``a`b``\n"),
+        (vec![styled("a", |s| s.link = Some("http://b/(c)".into()))], "[a](<http://b/(c)>)\n"),
         (
-            vec![styled("a", |s| s.link = Some("http://b/(c)".into()))],
-            "[a](<http://b/(c)>)\n",
-        ),
-        (
-            vec![
-                text("x "),
-                Span::Image {
-                    alt: "План".into(),
-                    target: "attachment:1".into(),
-                },
-            ],
+            vec![text("x "), Span::Image { alt: "План".into(), target: "attachment:1".into() }],
             "x ![План](attachment:1)\n",
         ),
     ];
@@ -275,14 +216,7 @@ fn empty_items_survive() {
     for checked in [None, Some(false), Some(true)] {
         let blocks = vec![
             item(0, None, None, "a"),
-            block(
-                Kind::Item {
-                    level: 0,
-                    number: None,
-                    checked,
-                },
-                vec![],
-            ),
+            block(Kind::Item { level: 0, number: None, checked }, vec![]),
             item(1, None, None, "b"),
         ];
         let out = render(&blocks);
@@ -382,16 +316,8 @@ fn model() -> impl Strategy<Value = Vec<Block>> {
         Just(Kind::Paragraph),
         (1..=6u8).prop_map(Kind::Heading),
         Just(Kind::Quote),
-        (
-            0..3u8,
-            prop::option::of(0..12u64),
-            prop::option::of(any::<bool>())
-        )
-            .prop_map(|(level, number, checked)| Kind::Item {
-                level,
-                number,
-                checked
-            }),
+        (0..3u8, prop::option::of(0..12u64), prop::option::of(any::<bool>()))
+            .prop_map(|(level, number, checked)| Kind::Item { level, number, checked }),
     ];
     let rich = (kind, prop::collection::vec(span(), 0..5)).prop_map(|(k, s)| block(k, s));
     let code = ("[a-z]{0,3}", "[a`~ \n]{0,8}")
@@ -403,10 +329,7 @@ fn model() -> impl Strategy<Value = Vec<Block>> {
 fn unnumbered(blocks: Vec<Block>) -> Vec<Block> {
     let mut blocks = normalize(blocks);
     for block in &mut blocks {
-        if let Kind::Item {
-            number: Some(n), ..
-        } = &mut block.kind
-        {
+        if let Kind::Item { number: Some(n), .. } = &mut block.kind {
             *n = 0;
         }
     }

@@ -22,19 +22,11 @@ impl Call {
 struct Reply(u16, String, Vec<(&'static str, String)>);
 
 fn reply(status: u16, body: Value) -> Reply {
-    Reply(
-        status,
-        body.to_string(),
-        vec![("Content-Type", "application/json".into())],
-    )
+    Reply(status, body.to_string(), vec![("Content-Type", "application/json".into())])
 }
 
 fn html(status: u16) -> Reply {
-    Reply(
-        status,
-        "<html>Войдите в Wi-Fi</html>".into(),
-        vec![("Content-Type", "text/html".into())],
-    )
+    Reply(status, "<html>Войдите в Wi-Fi</html>".into(), vec![("Content-Type", "text/html".into())])
 }
 
 /// Журнал общий с хранилищем токенов, чтобы проверять порядок действий.
@@ -72,13 +64,8 @@ fn site(handler: impl Fn(&Call, usize) -> Reply + Send + Sync + 'static) -> Site
                 let index = {
                     let mut calls = calls.lock().unwrap();
                     calls.push(call.clone());
-                    log.lock()
-                        .unwrap()
-                        .push(format!("{} {}", call.method, call.url));
-                    calls
-                        .iter()
-                        .filter(|c| c.is(&call.method, &call.url))
-                        .count()
+                    log.lock().unwrap().push(format!("{} {}", call.method, call.url));
+                    calls.iter().filter(|c| c.is(&call.method, &call.url)).count()
                 };
                 let Reply(status, body, headers) = handler(&call, index);
                 let mut response = Response::from_string(body).with_status_code(status);
@@ -108,29 +95,17 @@ impl TokenStore for Memory {
 }
 
 fn remote(site: &Site) -> (HttpRemote, Arc<Memory>) {
-    let tokens = Tokens {
-        access: "old".into(),
-        refresh: "r1".into(),
-    };
+    let tokens = Tokens { access: "old".into(), refresh: "r1".into() };
     let store = Arc::new(Memory(Mutex::new(Some(tokens)), site.log.clone()));
-    (
-        HttpRemote::new(site.base.clone(), store.clone(), "ru".into()),
-        store,
-    )
+    (HttpRemote::new(site.base.clone(), store.clone(), "ru".into()), store)
 }
 
 fn expired() -> Reply {
-    reply(
-        401,
-        json!({"code": "token_not_valid", "detail": "x", "fields": {}}),
-    )
+    reply(401, json!({"code": "token_not_valid", "detail": "x", "fields": {}}))
 }
 
 fn page(results: Value, count: usize) -> Reply {
-    reply(
-        200,
-        json!({"count": count, "next": null, "previous": null, "results": results}),
-    )
+    reply(200, json!({"count": count, "next": null, "previous": null, "results": results}))
 }
 
 fn note_json(id: &str) -> Value {
@@ -152,19 +127,10 @@ fn address_variants() {
     assert_eq!(urls("https://a.b/config/login"), ["https://a.b"]);
     assert_eq!(urls("https://a.b/notes/api/v1"), ["https://a.b/notes"]);
     assert_eq!(urls("HTTP://A.b:8000"), ["http://A.b:8000"]);
-    assert_eq!(
-        urls("localhost:8000"),
-        ["https://localhost:8000", "http://localhost:8000"]
-    );
-    assert_eq!(
-        urls("192.168.1.5:8000"),
-        ["https://192.168.1.5:8000", "http://192.168.1.5:8000"]
-    );
+    assert_eq!(urls("localhost:8000"), ["https://localhost:8000", "http://localhost:8000"]);
+    assert_eq!(urls("192.168.1.5:8000"), ["https://192.168.1.5:8000", "http://192.168.1.5:8000"]);
     for bad in ["", "  ", "ftp://x", "https://", "a b", "https://user@host"] {
-        assert!(
-            matches!(server_urls(bad), Err(LoginError::BadAddress)),
-            "{bad:?}"
-        );
+        assert!(matches!(server_urls(bad), Err(LoginError::BadAddress)), "{bad:?}");
     }
 }
 
@@ -198,13 +164,8 @@ fn login_returns_session() {
         ),
         _ => html(404),
     });
-    let (base, session) = login(
-        &format!("{}/config/", site.base),
-        "me@example.com",
-        "pass",
-        "ru",
-    )
-    .unwrap();
+    let (base, session) =
+        login(&format!("{}/config/", site.base), "me@example.com", "pass", "ru").unwrap();
     assert_eq!(base, site.base);
     assert_eq!(session.user_id.to_string(), A);
     assert_eq!(session.tokens.refresh, "r");
@@ -216,63 +177,33 @@ fn login_returns_session() {
 fn login_errors() {
     let wrong = site(|call, _| match call.url.as_str() {
         "/api/v1/status" => reply(200, json!({"setup_complete": true})),
-        _ => reply(
-            401,
-            json!({"code": "invalid_credentials", "detail": "Неверно", "fields": {}}),
-        ),
+        _ => reply(401, json!({"code": "invalid_credentials", "detail": "Неверно", "fields": {}})),
     });
     assert!(matches!(
         login(&wrong.base, "a", "b", "ru"),
         Err(LoginError::Rejected { code, detail }) if code == "invalid_credentials" && detail == "Неверно"
     ));
     let other = site(|_, _| html(200));
-    assert!(matches!(
-        login(&other.base, "a", "b", "ru"),
-        Err(LoginError::NotAServer)
-    ));
+    assert!(matches!(login(&other.base, "a", "b", "ru"), Err(LoginError::NotAServer)));
     // Пароль чужому сайту не отправлен.
-    assert!(
-        other
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|c| c.method == "GET")
-    );
-    assert!(matches!(
-        login("http://127.0.0.1:1", "a", "b", "ru"),
-        Err(LoginError::Offline)
-    ));
+    assert!(other.calls.lock().unwrap().iter().all(|c| c.method == "GET"));
+    assert!(matches!(login("http://127.0.0.1:1", "a", "b", "ru"), Err(LoginError::Offline)));
 }
 
 #[test]
 fn password_goes_to_the_redirect_target() {
     let status = |call: &Call, _| match call.url.as_str() {
         "/api/v1/status" => reply(200, json!({"setup_complete": true})),
-        _ => reply(
-            200,
-            json!({"access": "a", "refresh": "r", "user": {"id": A, "email": "e"}}),
-        ),
+        _ => reply(200, json!({"access": "a", "refresh": "r", "user": {"id": A, "email": "e"}})),
     };
     let target = site(status);
     let to = target.base.clone();
     let front = site(move |call, _| {
-        Reply(
-            301,
-            String::new(),
-            vec![("Location", format!("{to}{}", call.url))],
-        )
+        Reply(301, String::new(), vec![("Location", format!("{to}{}", call.url))])
     });
     let (base, _) = login(&front.base, "a", "secret", "ru").unwrap();
     assert_eq!(base, target.base);
-    assert!(
-        front
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|c| c.method == "GET")
-    );
+    assert!(front.calls.lock().unwrap().iter().all(|c| c.method == "GET"));
 }
 
 #[test]
@@ -280,19 +211,10 @@ fn captive_portal_is_offline() {
     for status in [200, 403, 404, 511] {
         let site = site(move |_, _| html(status));
         let (remote, _) = remote(&site);
-        assert_eq!(
-            remote.projects().unwrap_err(),
-            RemoteError::Offline,
-            "{status}"
-        );
-        assert_eq!(
-            remote.note(A.parse().unwrap()).unwrap_err(),
-            RemoteError::Offline
-        );
-        assert_eq!(
-            remote.project_exists(A.parse().unwrap()).unwrap_err(),
-            RemoteError::Offline
-        );
+        assert_eq!(remote.projects().unwrap_err(), RemoteError::Offline, "{status}");
+        assert_eq!(remote.note(A.parse().unwrap()).unwrap_err(), RemoteError::Offline);
+        assert_eq!(remote.delete_note(A.parse().unwrap()).unwrap_err(), RemoteError::Offline);
+        assert_eq!(remote.project_exists(A.parse().unwrap()).unwrap_err(), RemoteError::Offline);
     }
 }
 
@@ -313,10 +235,7 @@ fn refresh_saves_before_retry() {
     let (remote, store) = remote(&site);
     assert_eq!(remote.projects().unwrap(), []);
     let list = "GET /api/v1/projects?page=1&page_size=200";
-    assert_eq!(
-        *site.log.lock().unwrap(),
-        [list, "POST /api/v1/auth/refresh", "save r2", list]
-    );
+    assert_eq!(*site.log.lock().unwrap(), [list, "POST /api/v1/auth/refresh", "save r2", list]);
     assert_eq!(store.load().unwrap().access, "new");
 }
 
@@ -330,10 +249,7 @@ fn parallel_requests_refresh_once() {
         }
     });
     let calls = site.calls.lock().unwrap();
-    assert_eq!(
-        calls.iter().filter(|c| c.url.ends_with("/refresh")).count(),
-        1
-    );
+    assert_eq!(calls.iter().filter(|c| c.url.ends_with("/refresh")).count(), 1);
 }
 
 #[test]
@@ -346,13 +262,7 @@ fn refresh_rejected_is_expired() {
 
 #[test]
 fn refresh_network_failure_keeps_tokens() {
-    let site = site(|call, _| {
-        if call.url.ends_with("/refresh") {
-            html(502)
-        } else {
-            expired()
-        }
-    });
+    let site = site(|call, _| if call.url.ends_with("/refresh") { html(502) } else { expired() });
     let (remote, store) = remote(&site);
     assert_eq!(remote.projects().unwrap_err(), RemoteError::Offline);
     assert_eq!(store.load().unwrap().refresh, "r1");
@@ -361,23 +271,13 @@ fn refresh_network_failure_keeps_tokens() {
 #[test]
 fn all_pages_are_read() {
     let site = site(|call, _| {
-        let (id, next) = if call.url.contains("page=1&") {
-            (A, json!("x"))
-        } else {
-            (B, json!(null))
-        };
-        reply(
-            200,
-            json!({"count": 2, "next": next, "previous": null, "results": [note_json(id)]}),
-        )
+        let (id, next) =
+            if call.url.contains("page=1&") { (A, json!("x")) } else { (B, json!(null)) };
+        reply(200, json!({"count": 2, "next": next, "previous": null, "results": [note_json(id)]}))
     });
     let (remote, _) = remote(&site);
     assert_eq!(remote.notes().unwrap().len(), 2);
-    assert!(
-        site.calls.lock().unwrap()[0]
-            .url
-            .contains("ordering=created_at")
-    );
+    assert!(site.calls.lock().unwrap()[0].url.contains("ordering=created_at"));
 }
 
 #[test]
@@ -397,10 +297,7 @@ fn category_tree_is_flattened() {
         let inner = category(C, json!(B), json!([]));
         reply(
             200,
-            json!([
-                category(B, json!(null), json!([inner])),
-                category(A, json!(null), json!([]))
-            ]),
+            json!([category(B, json!(null), json!([inner])), category(A, json!(null), json!([]))]),
         )
     });
     let (remote, _) = remote(&site);
@@ -410,14 +307,7 @@ fn category_tree_is_flattened() {
         .iter()
         .map(|c| (c.id.to_string(), c.parent.map(|p| p.to_string())))
         .collect();
-    assert_eq!(
-        ids,
-        [
-            (B.into(), None),
-            (C.into(), Some(B.into())),
-            (A.into(), None)
-        ]
-    );
+    assert_eq!(ids, [(B.into(), None), (C.into(), Some(B.into())), (A.into(), None)]);
 }
 
 #[test]
@@ -434,17 +324,11 @@ fn errors_map() {
             title: String::new(),
             text: String::new(),
         };
-        remote(&site)
-            .0
-            .update_note(A.parse().unwrap(), 1, &fields)
-            .unwrap_err()
+        remote(&site).0.update_note(A.parse().unwrap(), 1, &fields).unwrap_err()
     };
     let body = |code: &str| json!({"code": code, "detail": "d", "fields": {}});
     assert_eq!(error(404, body("not_found"), vec![]), RemoteError::NotFound);
-    assert_eq!(
-        error(409, body("version_conflict"), vec![]),
-        RemoteError::VersionConflict
-    );
+    assert_eq!(error(409, body("version_conflict"), vec![]), RemoteError::VersionConflict);
     assert_eq!(
         error(429, body("throttled"), vec![("Retry-After", "7".into())]),
         RemoteError::RetryAfter(Duration::from_secs(7))
@@ -479,16 +363,11 @@ fn upload_is_multipart() {
         )
     });
     let (remote, _) = remote(&site);
-    let done = remote
-        .upload(B.parse().unwrap(), "мой \"план\"\r\n.png", b"\x00\xff\n")
-        .unwrap();
+    let done = remote.upload(B.parse().unwrap(), "мой \"план\"\r\n.png", b"\x00\xff\n").unwrap();
     assert_eq!(done.url, "/api/v1/files/x");
     let calls = site.calls.lock().unwrap();
     let body = String::from_utf8_lossy(&calls[0].body).into_owned();
-    assert!(
-        body.contains("name=\"file\"; filename=\"мой %22план%22.png\"\r\n"),
-        "{body}"
-    );
+    assert!(body.contains("name=\"file\"; filename=\"мой %22план%22.png\"\r\n"), "{body}");
     assert!(calls[0].body.windows(7).any(|w| w == b"\r\n\x00\xff\n\r\n"));
 }
 
@@ -502,9 +381,6 @@ fn download_sends_no_token() {
 
 #[test]
 fn debug_hides_tokens() {
-    let tokens = Tokens {
-        access: "secret-a".into(),
-        refresh: "secret-r".into(),
-    };
+    let tokens = Tokens { access: "secret-a".into(), refresh: "secret-r".into() };
     assert!(!format!("{tokens:?}").contains("secret"));
 }

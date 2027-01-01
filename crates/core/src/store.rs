@@ -242,28 +242,17 @@ pub(crate) fn image_type(bytes: &[u8]) -> &'static str {
 }
 
 fn changed(rows: usize) -> Result<()> {
-    if rows == 0 {
-        Err(Error::NotFound)
-    } else {
-        Ok(())
-    }
+    if rows == 0 { Err(Error::NotFound) } else { Ok(()) }
 }
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
         let files = dir.join("files");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&files)?;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&files)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         let path = dir.join("notes.db");
         // Права задаются до первой записи; файлы -wal и -shm их наследуют.
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&path)?;
+        fs::OpenOptions::new().create(true).append(true).mode(0o600).open(&path)?;
 
         let conn = Connection::open(&path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -285,10 +274,7 @@ impl Store {
 
     /// Транзакция записи. IMMEDIATE, чтобы ждать второй поток, а не получать SQLITE_BUSY.
     fn write(&self) -> Result<Transaction<'_>> {
-        Ok(Transaction::new_unchecked(
-            &self.conn,
-            TransactionBehavior::Immediate,
-        )?)
+        Ok(Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?)
     }
 
     fn file(&self, id: Id) -> PathBuf {
@@ -296,12 +282,8 @@ impl Store {
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
-        let mut query = self
-            .conn
-            .prepare_cached("SELECT * FROM project WHERE NOT deleted")?;
-        let mut list = query
-            .query_map([], project)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut query = self.conn.prepare_cached("SELECT * FROM project WHERE NOT deleted")?;
+        let mut list = query.query_map([], project)?.collect::<rusqlite::Result<Vec<_>>>()?;
         list.sort_by_cached_key(|p| (sort_key(&p.name), p.id));
         Ok(list)
     }
@@ -337,12 +319,10 @@ impl Store {
     }
 
     pub fn categories(&self, project: Id) -> Result<Vec<Category>> {
-        let mut query = self
-            .conn
-            .prepare_cached("SELECT * FROM category WHERE project = ? AND NOT deleted")?;
-        let mut list = query
-            .query_map([project], category)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut query =
+            self.conn.prepare_cached("SELECT * FROM category WHERE project = ? AND NOT deleted")?;
+        let mut list =
+            query.query_map([project], category)?.collect::<rusqlite::Result<Vec<_>>>()?;
         list.sort_by_cached_key(|c| (sort_key(&c.name), c.id));
         Ok(list)
     }
@@ -353,11 +333,9 @@ impl Store {
         while let Some(id) = current {
             depth += 1;
             current = tx
-                .query_row(
-                    "SELECT parent FROM category WHERE id = ? AND NOT deleted",
-                    [id],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT parent FROM category WHERE id = ? AND NOT deleted", [id], |r| {
+                    r.get(0)
+                })
                 .optional()?
                 .ok_or(Error::NotFound)?;
         }
@@ -389,10 +367,7 @@ impl Store {
             "category SET deleted = 1, error = NULL WHERE id",
         ] {
             // Вложенные категории ищутся до пометки, поэтому порядок не важен.
-            tx.execute(
-                &format!("{SUBTREE} UPDATE {target} IN (SELECT id FROM tree)"),
-                [id],
-            )?;
+            tx.execute(&format!("{SUBTREE} UPDATE {target} IN (SELECT id FROM tree)"), [id])?;
         }
         Ok(tx.commit()?)
     }
@@ -416,12 +391,7 @@ impl Store {
             "SELECT {NOTE_INFO}, text FROM note WHERE id = ? AND NOT deleted"
         ))?;
         Ok(query
-            .query_row([id], |r| {
-                Ok(Note {
-                    info: note_info(r)?,
-                    text: r.get(7)?,
-                })
-            })
+            .query_row([id], |r| Ok(Note { info: note_info(r)?, text: r.get(7)? }))
             .optional()?)
     }
 
@@ -467,11 +437,9 @@ impl Store {
     ) -> Result<Id> {
         let tx = self.write()?;
         let (title, text): (String, String) = tx
-            .query_row(
-                "SELECT title, text FROM note WHERE id = ? AND NOT deleted",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .query_row("SELECT title, text FROM note WHERE id = ? AND NOT deleted", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?
             .ok_or(Error::NotFound)?;
         // Адреса картинок могла заменить отправка, это не чужая правка.
@@ -602,12 +570,7 @@ impl Store {
                   WHERE NOT p.deleted AND NOT coalesce(c.deleted, 0) AND (n.dirty OR n.deleted))
              SELECT count(*), count(error) FROM item",
             [],
-            |r| {
-                Ok(Pending {
-                    count: r.get(0)?,
-                    errors: r.get(1)?,
-                })
-            },
+            |r| Ok(Pending { count: r.get(0)?, errors: r.get(1)? }),
         )?)
     }
 
@@ -636,8 +599,7 @@ impl Store {
         tx.commit()?;
         // Иначе удалённый текст остался бы в файле базы.
         self.conn.execute_batch("VACUUM;")?;
-        self.conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         for entry in fs::read_dir(&self.files)? {
             fs::remove_file(entry?.path())?;
         }

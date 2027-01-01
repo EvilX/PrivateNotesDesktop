@@ -90,10 +90,7 @@ fn forget_note(tx: &Transaction, id: Id) -> Result<()> {
         text = replace_target(&text, &target(server), &target(local));
     }
     tx.execute("DELETE FROM attachment WHERE note = ? AND state != 1", [id])?;
-    tx.execute(
-        "UPDATE attachment SET server_id = NULL WHERE note = ?",
-        [id],
-    )?;
+    tx.execute("UPDATE attachment SET server_id = NULL WHERE note = ?", [id])?;
     tx.execute(
         "UPDATE note SET server_id = NULL, version = 0, base_title = '', base_text = '',
          base_category = NULL, text = ?2, dirty = 1, error = NULL WHERE id = ?1",
@@ -104,11 +101,9 @@ fn forget_note(tx: &Transaction, id: Id) -> Result<()> {
 
 fn local_id(conn: &Connection, table: Table, server: ServerId) -> Result<Option<Id>> {
     Ok(conn
-        .query_row(
-            &format!("SELECT id FROM {} WHERE server_id = ?", table.name()),
-            [server],
-            |r| r.get(0),
-        )
+        .query_row(&format!("SELECT id FROM {} WHERE server_id = ?", table.name()), [server], |r| {
+            r.get(0)
+        })
         .optional()?)
 }
 
@@ -119,11 +114,8 @@ fn drop_categories(tx: &Transaction, project: Id, alive: &HashSet<ServerId>) -> 
         .prepare("SELECT id, server_id FROM category WHERE project = ? AND server_id IS NOT NULL")?
         .query_map([project], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<(Id, ServerId)>>>()?;
-    let gone: Vec<Id> = gone
-        .into_iter()
-        .filter(|(_, server)| !alive.contains(server))
-        .map(|(id, _)| id)
-        .collect();
+    let gone: Vec<Id> =
+        gone.into_iter().filter(|(_, server)| !alive.contains(server)).map(|(id, _)| id).collect();
     if gone.is_empty() {
         return Ok(false);
     }
@@ -140,10 +132,7 @@ fn drop_categories(tx: &Transaction, project: Id, alive: &HashSet<ServerId>) -> 
         .collect::<rusqlite::Result<HashSet<Id>>>()?;
     for id in &needed {
         tx.execute("UPDATE category SET error = NULL WHERE id = ?", [id])?;
-        tx.execute(
-            "UPDATE note SET error = NULL WHERE category = ? AND dirty",
-            [id],
-        )?;
+        tx.execute("UPDATE note SET error = NULL WHERE category = ? AND dirty", [id])?;
     }
     for id in gone {
         if needed.contains(&id) {
@@ -244,8 +233,7 @@ impl Store {
     /// Картинки из текста заметки, которых ещё нет на сервере.
     pub(crate) fn images_to_send(&self, note: Id) -> Result<Vec<ImageToSend>> {
         let text: String =
-            self.conn
-                .query_row("SELECT text FROM note WHERE id = ?", [note], |r| r.get(0))?;
+            self.conn.query_row("SELECT text FROM note WHERE id = ?", [note], |r| r.get(0))?;
         let rows = self
             .conn
             .prepare_cached(
@@ -260,14 +248,9 @@ impl Store {
                 continue;
             }
             match fs::read(self.file(id)) {
-                Ok(bytes) => images.push(ImageToSend {
-                    id,
-                    filename,
-                    bytes,
-                }),
+                Ok(bytes) => images.push(ImageToSend { id, filename, bytes }),
                 Err(_) => {
-                    self.conn
-                        .execute("UPDATE attachment SET state = 2 WHERE id = ?", [id])?;
+                    self.conn.execute("UPDATE attachment SET state = 2 WHERE id = ?", [id])?;
                 }
             }
         }
@@ -276,10 +259,7 @@ impl Store {
 
     pub(crate) fn image_sent(&self, image: Id, server_id: ServerId) -> Result<()> {
         let tx = self.write()?;
-        tx.execute(
-            "UPDATE attachment SET server_id = ?2 WHERE id = ?1",
-            [image, server_id],
-        )?;
+        tx.execute("UPDATE attachment SET server_id = ?2 WHERE id = ?1", [image, server_id])?;
         let note = tx
             .query_row(
                 "SELECT n.id, n.text FROM note n JOIN attachment a ON a.note = n.id WHERE a.id = ?",
@@ -289,10 +269,7 @@ impl Store {
             .optional()?;
         if let Some((note, text)) = note {
             let text = resolve_images(&tx, note, &text)?;
-            tx.execute(
-                "UPDATE note SET text = ?2 WHERE id = ?1",
-                params![note, text],
-            )?;
+            tx.execute("UPDATE note SET text = ?2 WHERE id = ?1", params![note, text])?;
         }
         Ok(tx.commit()?)
     }
@@ -311,10 +288,7 @@ impl Store {
 
     /// Объекта на сервере больше нет: чтение списков решит, что с ним делать.
     pub(crate) fn clear_dirty(&self, table: Table, id: Id) -> Result<()> {
-        self.conn.execute(
-            &format!("UPDATE {} SET dirty = 0 WHERE id = ?", table.name()),
-            [id],
-        )?;
+        self.conn.execute(&format!("UPDATE {} SET dirty = 0 WHERE id = ?", table.name()), [id])?;
         Ok(())
     }
 
@@ -346,8 +320,7 @@ impl Store {
     }
 
     pub(crate) fn mark_dirty(&self, note: Id) -> Result<()> {
-        self.conn
-            .execute("UPDATE note SET dirty = 1 WHERE id = ?", [note])?;
+        self.conn.execute("UPDATE note SET dirty = 1 WHERE id = ?", [note])?;
         Ok(())
     }
 
@@ -365,8 +338,7 @@ impl Store {
     /// После запуска отклонённое стоит попробовать ещё раз.
     pub(crate) fn clear_errors(&self) -> Result<()> {
         for table in [Table::Project, Table::Category, Table::Note] {
-            self.conn
-                .execute(&format!("UPDATE {} SET error = NULL", table.name()), [])?;
+            self.conn.execute(&format!("UPDATE {} SET error = NULL", table.name()), [])?;
         }
         Ok(())
     }
@@ -396,8 +368,7 @@ impl Store {
     }
 
     pub(crate) fn purge(&self, table: Table, id: Id) -> Result<()> {
-        self.conn
-            .execute(&format!("DELETE FROM {} WHERE id = ?", table.name()), [id])?;
+        self.conn.execute(&format!("DELETE FROM {} WHERE id = ?", table.name()), [id])?;
         Ok(())
     }
 
@@ -683,9 +654,8 @@ impl Store {
     }
 
     pub(crate) fn server_projects(&self) -> Result<Vec<ServerId>> {
-        let mut query = self
-            .conn
-            .prepare_cached("SELECT server_id FROM project WHERE server_id NOTNULL")?;
+        let mut query =
+            self.conn.prepare_cached("SELECT server_id FROM project WHERE server_id NOTNULL")?;
         let list = query.query_map([], |r| r.get(0))?;
         Ok(list.collect::<rusqlite::Result<_>>()?)
     }
@@ -741,10 +711,7 @@ impl Store {
             for note in unsent {
                 forget_note(&tx, note)?;
             }
-            tx.execute(
-                "DELETE FROM note WHERE project = ? AND (deleted OR NOT dirty)",
-                [id],
-            )?;
+            tx.execute("DELETE FROM note WHERE project = ? AND (deleted OR NOT dirty)", [id])?;
             drop_categories(&tx, id, &HashSet::new())?;
             tx.execute(
                 "UPDATE project SET server_id = NULL, dirty = 1, rev = rev + 1, error = NULL
@@ -765,11 +732,8 @@ impl Store {
             .collect::<rusqlite::Result<HashSet<_>>>()?;
         for entry in fs::read_dir(&self.files).map_err(Error::Io)? {
             let entry = entry?;
-            let known = entry
-                .file_name()
-                .to_string_lossy()
-                .parse()
-                .is_ok_and(|id| used.contains(&id));
+            let known =
+                entry.file_name().to_string_lossy().parse().is_ok_and(|id| used.contains(&id));
             let old = entry.metadata()?.modified()? < SystemTime::now() - Duration::from_secs(3600);
             if !known && old {
                 fs::remove_file(entry.path())?;

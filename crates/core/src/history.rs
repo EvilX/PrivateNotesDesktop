@@ -10,11 +10,7 @@ pub struct History<T> {
 
 impl<T> History<T> {
     pub fn new(limit: usize) -> Self {
-        History {
-            limit,
-            past: VecDeque::new(),
-            future: Vec::new(),
-        }
+        History { limit, past: VecDeque::new(), future: Vec::new() }
     }
 
     /// Запоминает состояние перед правкой.

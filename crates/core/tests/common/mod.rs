@@ -25,11 +25,7 @@ pub struct FakeRemote(Arc<Mutex<State>>);
 impl State {
     fn now(&mut self) -> String {
         self.clock += 1;
-        format!(
-            "2027-01-01T00:{:02}:{:02}.000000Z",
-            self.clock / 60,
-            self.clock % 60
-        )
+        format!("2027-01-01T00:{:02}:{:02}.000000Z", self.clock / 60, self.clock % 60)
     }
 
     fn subtree(&self, id: ServerId) -> Vec<ServerId> {
@@ -37,24 +33,15 @@ impl State {
         let mut i = 0;
         while i < ids.len() {
             let parent = Some(ids[i]);
-            ids.extend(
-                self.categories
-                    .iter()
-                    .filter(|c| c.parent == parent)
-                    .map(|c| c.id),
-            );
+            ids.extend(self.categories.iter().filter(|c| c.parent == parent).map(|c| c.id));
             i += 1;
         }
         ids
     }
 
     fn check(&self, f: &NoteFields) -> Result<(), RemoteError> {
-        let rejected = |code: &str| {
-            Err(RemoteError::Rejected {
-                code: code.into(),
-                detail: code.into(),
-            })
-        };
+        let rejected =
+            |code: &str| Err(RemoteError::Rejected { code: code.into(), detail: code.into() });
         if f.text.chars().count() > 1_000_000 {
             return rejected("validation_error");
         }
@@ -62,10 +49,7 @@ impl State {
             return rejected("validation_error");
         }
         if let Some(id) = f.category
-            && !self
-                .categories
-                .iter()
-                .any(|c| c.id == id && c.project == f.project)
+            && !self.categories.iter().any(|c| c.id == id && c.project == f.project)
         {
             return rejected("category_wrong_project");
         }
@@ -223,21 +207,14 @@ impl Remote for FakeRemote {
     fn create_project(&self, p: &Project) -> Result<RProject, RemoteError> {
         self.call("create_project")?;
         let id = self.add_project(&p.name);
-        Ok(self
-            .all_projects()
-            .into_iter()
-            .find(|p| p.id == id)
-            .unwrap())
+        Ok(self.all_projects().into_iter().find(|p| p.id == id).unwrap())
     }
 
     fn update_project(&self, id: ServerId, p: &Project) -> Result<(), RemoteError> {
         self.call("update_project")?;
         let mut state = self.0.lock().unwrap();
-        let project = state
-            .projects
-            .iter_mut()
-            .find(|x| x.id == id)
-            .ok_or(RemoteError::NotFound)?;
+        let project =
+            state.projects.iter_mut().find(|x| x.id == id).ok_or(RemoteError::NotFound)?;
         project.name = p.name.clone();
         Ok(())
     }
@@ -262,12 +239,7 @@ impl Remote for FakeRemote {
         if !state.projects.iter().any(|p| p.id == project) {
             return Err(RemoteError::NotFound);
         }
-        Ok(state
-            .categories
-            .iter()
-            .filter(|c| c.project == project)
-            .cloned()
-            .collect())
+        Ok(state.categories.iter().filter(|c| c.project == project).cloned().collect())
     }
 
     fn create_category(
@@ -300,11 +272,7 @@ impl Remote for FakeRemote {
             }
         }
         let id = self.add_category(project, parent, &c.name);
-        Ok(self
-            .all_categories()
-            .into_iter()
-            .find(|c| c.id == id)
-            .unwrap())
+        Ok(self.all_categories().into_iter().find(|c| c.id == id).unwrap())
     }
 
     fn update_category(
@@ -315,11 +283,8 @@ impl Remote for FakeRemote {
     ) -> Result<(), RemoteError> {
         self.call("update_category")?;
         let mut state = self.0.lock().unwrap();
-        let category = state
-            .categories
-            .iter_mut()
-            .find(|x| x.id == id)
-            .ok_or(RemoteError::NotFound)?;
+        let category =
+            state.categories.iter_mut().find(|x| x.id == id).ok_or(RemoteError::NotFound)?;
         category.name = c.name.clone();
         category.parent = parent;
         Ok(())
@@ -333,9 +298,7 @@ impl Remote for FakeRemote {
         }
         let ids = state.subtree(id);
         state.categories.retain(|c| !ids.contains(&c.id));
-        state
-            .notes
-            .retain(|n| n.info.category.is_none_or(|c| !ids.contains(&c)));
+        state.notes.retain(|n| n.info.category.is_none_or(|c| !ids.contains(&c)));
         Ok(())
     }
 
@@ -346,21 +309,14 @@ impl Remote for FakeRemote {
 
     fn note(&self, id: ServerId) -> Result<RNote, RemoteError> {
         self.call("note")?;
-        self.all_notes()
-            .into_iter()
-            .find(|n| n.info.id == id)
-            .ok_or(RemoteError::NotFound)
+        self.all_notes().into_iter().find(|n| n.info.id == id).ok_or(RemoteError::NotFound)
     }
 
     fn create_note(&self, f: &NoteFields) -> Result<RNote, RemoteError> {
         self.call("create_note")?;
         self.0.lock().unwrap().check(f)?;
         let id = self.add_note(f.project, f.category, f.title.trim(), &f.text);
-        Ok(self
-            .all_notes()
-            .into_iter()
-            .find(|n| n.info.id == id)
-            .unwrap())
+        Ok(self.all_notes().into_iter().find(|n| n.info.id == id).unwrap())
     }
 
     fn update_note(
@@ -416,11 +372,8 @@ impl Remote for FakeRemote {
             url: format!("/files/{id}"),
         };
         state.files.insert(attachment.url.clone(), bytes.to_vec());
-        let note = state
-            .notes
-            .iter_mut()
-            .find(|n| n.info.id == note)
-            .ok_or(RemoteError::NotFound)?;
+        let note =
+            state.notes.iter_mut().find(|n| n.info.id == note).ok_or(RemoteError::NotFound)?;
         note.attachments.push(attachment.clone());
         Ok(attachment)
     }

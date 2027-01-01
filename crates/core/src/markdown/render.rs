@@ -13,9 +13,7 @@ enum Keep {
 fn marker(kind: &Kind) -> String {
     match kind {
         Kind::Heading(level) => format!("{} ", "#".repeat(*level as usize)),
-        Kind::Item {
-            number, checked, ..
-        } => {
+        Kind::Item { number, checked, .. } => {
             let mark = match checked {
                 Some(true) => "[x] ",
                 Some(false) => "[ ] ",
@@ -32,11 +30,7 @@ fn marker(kind: &Kind) -> String {
 }
 
 fn write_rich(block: &Block, strategy: Strategy, indent: usize) -> String {
-    let lines = lines(
-        &block.spans,
-        matches!(block.kind, Kind::Heading(_)),
-        strategy,
-    );
+    let lines = lines(&block.spans, matches!(block.kind, Kind::Heading(_)), strategy);
     let marker = marker(&block.kind);
     let rest = match block.kind {
         Kind::Quote => marker.clone(),
@@ -63,22 +57,15 @@ fn write(block: &Block, indent: usize) -> String {
             let text = block.plain();
             let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
             let fence = "`".repeat(longest.max(2) + 1);
-            let lang = lang
-                .replace('\\', "\\\\")
-                .replace('&', "&amp;")
-                .replace('`', "&#96;");
+            let lang = lang.replace('\\', "\\\\").replace('&', "&amp;").replace('`', "&#96;");
             let end = if text.is_empty() { "" } else { "\n" };
             format!("{fence}{lang}\n{text}{end}{fence}\n")
         }
         _ => {
             let expected = match &block.kind {
-                Kind::Item {
-                    number, checked, ..
-                } => Kind::Item {
-                    level: 0,
-                    number: *number,
-                    checked: *checked,
-                },
+                Kind::Item { number, checked, .. } => {
+                    Kind::Item { level: 0, number: *number, checked: *checked }
+                }
                 kind => kind.clone(),
             };
             STRATEGIES
@@ -157,10 +144,7 @@ fn assemble(blocks: &[Block], keep: Keep) -> String {
 /// Номера пунктов могут сдвинуться из-за соседей, это не потеря.
 fn without_numbers(mut blocks: Vec<Block>) -> Vec<Block> {
     for block in &mut blocks {
-        if let Kind::Item {
-            number: Some(n), ..
-        } = &mut block.kind
-        {
+        if let Kind::Item { number: Some(n), .. } = &mut block.kind {
             *n = 0;
         }
     }
