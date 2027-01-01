@@ -623,11 +623,21 @@ impl Window {
     fn show_account(&self) {
         let Some(remote) = self.online() else { return };
         let this = self.this.clone();
-        account::show(&self.window, remote, move || {
-            if let Some(window) = this.upgrade() {
-                window.session_ended();
-            }
-        });
+        let opener = this.clone();
+        account::show(
+            &self.window,
+            remote,
+            move || {
+                if let Some(window) = this.upgrade() {
+                    window.session_ended();
+                }
+            },
+            move |note| {
+                if let Some(window) = opener.upgrade() {
+                    window.arrive(note, false);
+                }
+            },
+        );
     }
 
     fn show_trash(&self) {
@@ -650,9 +660,7 @@ impl Window {
             Restored::File(file) => (file.note, true),
         };
         let Some(note) = note else { return };
-        self.arriving.set(Some((note, files, Instant::now())));
-        self.open_arrived();
-        self.kick();
+        self.arrive(note, files);
         if let Restored::File(file) = restored
             && file.is_image
             && let Some(id) = self.store.local_note(note).ok().flatten()
@@ -660,6 +668,13 @@ impl Window {
             // Картинка могла остаться в тексте.
             self.load_image(id, file, |window, _| window.editor.refresh());
         }
+    }
+
+    /// Открывает заметку с сервера. Если её здесь ещё нет, ждёт синхронизации.
+    fn arrive(&self, note: ServerId, files: bool) {
+        self.arriving.set(Some((note, files, Instant::now())));
+        self.open_arrived();
+        self.kick();
     }
 
     fn open_arrived(&self) {

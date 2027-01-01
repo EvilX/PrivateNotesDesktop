@@ -1,6 +1,7 @@
-//! Аккаунт на сервере: двухфакторный вход, занятое место, сессии и пароль.
+//! Аккаунт на сервере: двухфакторный вход, занятое место, сессии, пароль и публичные ссылки.
 
 use crate::dates;
+use crate::links;
 use crate::online::{Rows, icon_button, message, request, row, text_button, toast};
 use crate::size::format_size;
 use crate::tr;
@@ -19,22 +20,26 @@ struct Account {
     sessions: Rows,
     others: gtk::Button,
     ended: Box<dyn Fn()>,
+    links: links::Links,
     this: Weak<Account>,
 }
 
 type Codes = Result<Vec<String>, RemoteError>;
 
 /// `ended` вызывается после смены пароля: сервер закрыл все сессии, и эту тоже.
+/// `open` получает заметку, выбранную в списке ссылок, когда окно уже закрыто.
 pub fn show(
     parent: &impl IsA<gtk::Widget>,
     remote: HttpRemote,
     ended: impl Fn() + 'static,
+    open: impl Fn(ServerId) + 'static,
 ) -> adw::PreferencesDialog {
     let dialog = adw::PreferencesDialog::builder().title(tr!("Account", "Аккаунт")).build();
     let account = Rc::new_cyclic(|this: &Weak<Account>| {
         let others = this.clone();
         Account {
             dialog: dialog.clone(),
+            links: links::Links::new(&dialog, remote.clone(), open),
             remote,
             two_factor: Rows::new(tr!("Two-Factor Login", "Двухфакторный вход")),
             storage: Rows::new(tr!("Space Used", "Занятое место")),
@@ -54,12 +59,16 @@ pub fn show(
     });
     account.others.set_visible(false);
     account.sessions.group.set_header_suffix(Some(&account.others));
-    let page = adw::PreferencesPage::new();
+    let page = adw::PreferencesPage::builder()
+        .title(tr!("Settings", "Настройки"))
+        .icon_name("emblem-system-symbolic")
+        .build();
     page.add(&account.two_factor.group);
     page.add(&account.storage.group);
     page.add(&account.sessions.group);
     page.add(&account.password_group());
     dialog.add(&page);
+    dialog.add(account.links.page());
     account.load_me();
     account.load_storage();
     account.load_sessions();

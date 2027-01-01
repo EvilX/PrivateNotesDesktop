@@ -14,6 +14,21 @@ pub struct RShare {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct SharedNote {
+    pub id: ServerId,
+    pub title: String,
+}
+
+/// Ссылка в общем списке, вместе со своей заметкой.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct NoteShare {
+    pub id: ServerId,
+    pub has_password: bool,
+    pub created_at: String,
+    pub note: SharedNote,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct RSession {
     pub id: ServerId,
     /// Браузер или приложение.
@@ -60,6 +75,17 @@ type Result<T> = std::result::Result<T, RemoteError>;
 impl HttpRemote {
     pub fn shares(&self, note: ServerId) -> Result<Vec<RShare>> {
         self.get(&format!("/notes/{note}/shares"))
+    }
+
+    /// Страница ссылок всех заметок, сначала новые, и есть ли следующая.
+    pub fn all_shares(&self, page: u32) -> Result<(Vec<NoteShare>, bool)> {
+        #[derive(Deserialize)]
+        struct Page {
+            next: Option<String>,
+            results: Vec<NoteShare>,
+        }
+        let reply: Page = self.get(&format!("/shares?page={page}&page_size=50"))?;
+        Ok((reply.results, reply.next.is_some()))
     }
 
     /// Пустой пароль: ссылка открывается без него.

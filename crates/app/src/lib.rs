@@ -10,6 +10,7 @@ pub mod files;
 pub mod hotkeys;
 mod hotkeys_page;
 pub mod i18n;
+pub mod links;
 pub mod login;
 pub mod notes;
 pub mod online;

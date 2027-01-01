@@ -304,7 +304,7 @@ fn account_shows_used_space() {
             _ => error(404, "not_found"),
         });
         let window = window(if known { "Space" } else { "OldServer" });
-        let dialog = account::show(&window, remote(base), || ());
+        let dialog = account::show(&window, remote(base), || (), |_| ());
         if known {
             assert!(wait(|| shows(&dialog, "1.5MB") && shows(&dialog, "2KB")));
             assert!(shows(&dialog, "Files: 3") && shows(&dialog, "Notes: 12"));
@@ -357,7 +357,7 @@ fn two_factor_is_turned_on() {
         }
     });
     let window = window("TwoFactor");
-    let dialog = account::show(&window, remote(base), || ());
+    let dialog = account::show(&window, remote(base), || (), |_| ());
     assert!(wait(|| shows(&dialog, "me@example.com") && shows(&dialog, "Firefox, Linux")));
     // Текущую сессию отсюда не закрыть.
     let close = all::<gtk::Button>(&dialog);
@@ -393,7 +393,7 @@ fn password_change_ends_the_session() {
     let window = window("Password");
     let ended = Rc::new(Cell::new(false));
     let result = ended.clone();
-    let dialog = account::show(&window, remote(base), move || result.set(true));
+    let dialog = account::show(&window, remote(base), move || result.set(true), |_| ());
     fill(&dialog, "Current password", "old");
     fill(&dialog, "New password", "new-1");
     fill(&dialog, "New password again", "new-2");
@@ -555,4 +555,80 @@ fn uploaded_files_are_reported_in_order() {
     files.upload(&remote, note, chosen(), false);
     wait(|| button(files.widget(), "Attach Files…").is_some());
     assert!(log.borrow().is_empty());
+}
+
+/// Ссылки всех заметок: замок, следующая страница, удаление и переход к заметке.
+#[gtk::test]
+fn account_lists_public_links() {
+    const LAST: &str = "0199f000-0000-7000-8000-000000000003";
+    let share = |id: &str, title: &str, locked: bool| {
+        json!({"id": id, "url": "https://n/s/x", "has_password": locked,
+            "created_at": "2027-01-01T10:00:00Z",
+            "note": {"id": id, "title": title, "project": ID, "category": null}})
+    };
+    let left = Mutex::new(vec![
+        share(ID, "Secret <b>soup</b>", true),
+        share("0199f000-0000-7000-8000-000000000002", "", false),
+        share(LAST, "Plain", false),
+    ]);
+    let (base, calls) = serve(move |call, _| {
+        let mut left = left.lock().unwrap();
+        // По две на странице.
+        let page = |left: &[Value], n: usize| {
+            let results: Vec<_> = left.iter().skip(n * 2 - 2).take(2).cloned().collect();
+            let next = (left.len() > n * 2).then_some("x");
+            (200, json!({"count": left.len(), "next": next, "results": results}))
+        };
+        match call {
+            "GET /shares?page=1&page_size=50" => page(&left, 1),
+            "GET /shares?page=2&page_size=50" => page(&left, 2),
+            _ if call.starts_with("DELETE /shares/") => {
+                left.remove(0);
+                (204, Value::Null)
+            }
+            _ => error(404, "not_found"),
+        }
+    });
+    let window = window("Links");
+    let opened = Rc::new(Cell::new(None));
+    let result = opened.clone();
+    let dialog = account::show(&window, remote(base), || (), move |id| result.set(Some(id)));
+    assert!(wait(|| shows(&dialog, "Secret <b>soup</b>") && shows(&dialog, "Untitled")));
+    let locks = || {
+        let images = all::<gtk::Image>(&dialog);
+        let tip = Some("Password protected".into());
+        images.iter().filter(|i| i.tooltip_text() == tip).count()
+    };
+    assert_eq!(locks(), 1);
+    assert!(!shows(&dialog, "Plain"));
+    press(&dialog, "Show More");
+    assert!(wait(|| shows(&dialog, "Plain")));
+    assert!(button(&dialog, "Show More").is_none());
+
+    press(&dialog, "Delete Link");
+    let question = || {
+        all::<gtk::Button>(&window)
+            .into_iter()
+            .find(|b| all::<gtk::Label>(b).iter().any(|l| l.label() == "Delete Link"))
+    };
+    assert!(wait(|| question().is_some()));
+    let deleted = || calls.lock().unwrap().iter().any(|c| c.0 == format!("DELETE /shares/{ID}"));
+    assert!(!deleted());
+    question().unwrap().emit_clicked();
+    assert!(wait(|| deleted() && !shows(&dialog, "Secret")));
+    assert!(wait(|| shows(&dialog, "Plain")));
+    assert_eq!(locks(), 0);
+
+    let rows = all::<adw::ActionRow>(&dialog);
+    let row = rows.iter().find(|r| r.title() == "Plain").unwrap();
+    adw::prelude::ActionRowExt::activate(row);
+    assert_eq!(opened.get(), Some(LAST.parse().unwrap()));
+}
+
+/// Сервер старой версии списка ссылок не даёт.
+#[gtk::test]
+fn old_server_has_no_list_of_links() {
+    let (base, _) = serve(|_, _| error(404, "not_found"));
+    let dialog = account::show(&window("OldLinks"), remote(base), || (), |_| ());
+    assert!(wait(|| shows(&dialog, "The server cannot list the links yet")));
 }

@@ -587,3 +587,20 @@ fn trash_requests() {
     assert!(calls[9].is("DELETE", &format!("/api/v1/trash/files/{A}")));
     assert!(calls[10].is("DELETE", "/api/v1/trash/files"));
 }
+
+#[test]
+fn share_links_of_all_notes() {
+    let site = site(|call, _| {
+        let share = json!({"id": B, "url": "https://n/s/x", "has_password": true,
+            "created_at": "2027-01-01T00:00:00Z",
+            "note": {"id": A, "title": "Борщ", "project": B, "category": null}});
+        let next = call.url.contains("page=1&").then_some("x");
+        reply(200, json!({"count": 2, "next": next, "results": [share]}))
+    });
+    let (remote, _) = remote(&site);
+    let (list, more) = remote.all_shares(1).unwrap();
+    assert_eq!((list[0].note.title.as_str(), list[0].has_password, more), ("Борщ", true, true));
+    assert!(!remote.all_shares(2).unwrap().1);
+    let calls = site.calls.lock().unwrap();
+    assert!(calls[1].is("GET", "/api/v1/shares?page=2&page_size=50"));
+}

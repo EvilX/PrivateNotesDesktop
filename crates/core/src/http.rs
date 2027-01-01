@@ -3,7 +3,7 @@
 mod account;
 mod trash;
 
-pub use account::{Me, RSession, RShare, Storage, TwoFactorSetup};
+pub use account::{Me, NoteShare, RSession, RShare, Storage, TwoFactorSetup};
 pub use trash::{TrashedFile, TrashedNote};
 
 use crate::remote::*;
