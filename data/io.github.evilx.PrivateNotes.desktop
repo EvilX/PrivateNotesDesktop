@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Private Notes
+Comment=Notes on your own server, available offline
+Comment[ru]=Заметки на своём сервере, доступные без сети
+Exec=private-notes
+Icon=io.github.evilx.PrivateNotes
+Terminal=false
+Categories=GNOME;GTK;Office;
+Keywords=notes;markdown;offline;
+Keywords[ru]=заметки;записи;markdown;
+StartupNotify=true

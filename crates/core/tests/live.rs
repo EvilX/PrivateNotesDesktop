@@ -1,0 +1,155 @@
+//! Проверка с настоящим сервером. Запускается через scripts/live-test.sh.
+
+use private_notes_core::http::{HttpRemote, LoginError, TokenStore, Tokens, login};
+use private_notes_core::store::{Id, NoteFilter, Store};
+use private_notes_core::sync::sync_once;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+const EMAIL: &str = "live@example.com";
+const PASSWORD: &str = "Korrekt-Horse-42";
+const SUFFIX: &str = "(конфликт)";
+
+#[derive(Default)]
+struct Memory(Mutex<Option<Tokens>>);
+
+impl TokenStore for Memory {
+    fn load(&self) -> Option<Tokens> {
+        self.0.lock().unwrap().clone()
+    }
+    fn save(&self, tokens: &Tokens) {
+        *self.0.lock().unwrap() = Some(tokens.clone());
+    }
+    fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+struct Device {
+    store: Store,
+    remote: HttpRemote,
+    tokens: Arc<Memory>,
+    _dir: tempfile::TempDir,
+}
+
+impl Device {
+    fn new(server: &str) -> Self {
+        let (base, session) = login(server, EMAIL, PASSWORD, "ru").unwrap();
+        let tokens = Arc::new(Memory::default());
+        tokens.save(&session.tokens);
+        let dir = tempfile::tempdir().unwrap();
+        Device {
+            store: Store::open(dir.path()).unwrap(),
+            remote: HttpRemote::new(base, tokens.clone(), "ru".into()),
+            tokens,
+            _dir: dir,
+        }
+    }
+
+    fn sync(&self) {
+        sync_once(&self.store, &self.remote, SUFFIX, &|| ()).unwrap();
+        let pending = self.store.pending().unwrap();
+        assert_eq!((pending.count, pending.errors), (0, 0));
+    }
+
+    fn project(&self) -> Id {
+        self.store.projects().unwrap()[0].id
+    }
+
+    /// Заметки по заголовкам: путь категории и текст.
+    fn contents(&self) -> BTreeMap<String, (Option<String>, String)> {
+        let project = self.project();
+        let categories = self.store.categories(project).unwrap();
+        let notes = self.store.notes(project, NoteFilter::All).unwrap();
+        notes
+            .into_iter()
+            .map(|info| {
+                let category = categories.iter().find(|c| Some(c.id) == info.category);
+                let text = self.store.note(info.id).unwrap().unwrap().text;
+                (info.title, (category.map(|c| c.name.clone()), text))
+            })
+            .collect()
+    }
+
+    fn find(&self, title: &str) -> Id {
+        let notes = self.store.notes(self.project(), NoteFilter::All).unwrap();
+        notes.into_iter().find(|n| n.title == title).unwrap().id
+    }
+}
+
+fn png() -> Vec<u8> {
+    // Прозрачная точка 1×1.
+    let hex = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489\
+               0000000d49444154789c6360000002000001e221bc330000000049454e44ae426082";
+    let hex: String = hex.split_whitespace().collect();
+    (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+}
+
+#[test]
+#[ignore = "нужен сервер: scripts/live-test.sh"]
+fn two_devices_agree() {
+    let server = std::env::var("PN_TEST_URL").expect("PN_TEST_URL");
+    let body =
+        format!(r#"{{"email":"{EMAIL}","password":"{PASSWORD}","password_confirm":"{PASSWORD}"}}"#);
+    ureq::post(format!("{server}/api/v1/auth/register"))
+        .header("Content-Type", "application/json")
+        .send(body)
+        .expect("регистрация первого пользователя");
+    let wrong = login(&server, EMAIL, "wrong", "ru");
+    assert!(matches!(wrong, Err(LoginError::Rejected { .. })), "{wrong:?}");
+
+    let a = Device::new(&server);
+    let b = Device::new(&server);
+
+    // Создание: вложенные категории, заметка с картинкой.
+    let project = a.store.create_project("Дом").unwrap();
+    let kitchen = a.store.create_category(project, None, "Кухня").unwrap();
+    let devices = a.store.create_category(project, Some(kitchen), "Техника").unwrap();
+    let note = a.store.create_note(project, Some(devices)).unwrap();
+    let image = a.store.add_image(note, "точка.png", &png()).unwrap();
+    a.store.save_note(note, "Плита", &format!("# Плита\n\n![т](attachment:{image})\n")).unwrap();
+    a.sync();
+    b.sync();
+    assert_eq!(b.contents(), a.contents());
+    assert_eq!(b.contents()["Плита"].0.as_deref(), Some("Техника"));
+    let text = &b.contents()["Плита"].1;
+    let id = text.split("attachment:").nth(1).unwrap().split(')').next().unwrap();
+    let file = b.store.attachment(id.parse().unwrap()).unwrap().expect("картинка скачана");
+    assert_eq!(file.filename, "точка.png");
+
+    // Правка и перенос.
+    let on_b = b.find("Плита");
+    b.store.save_note(on_b, "Плита", "новый текст\n").unwrap();
+    b.store.move_note(on_b, None).unwrap();
+    b.sync();
+    a.sync();
+    assert_eq!(a.contents()["Плита"], (None, "новый текст\n".into()));
+
+    // Конфликт: обе версии остаются на обоих устройствах.
+    a.store.save_note(note, "Плита", "с первого\n").unwrap();
+    b.store.save_note(on_b, "Плита", "со второго\n").unwrap();
+    a.sync();
+    b.sync();
+    a.sync();
+    let all = a.contents();
+    assert_eq!(all, b.contents());
+    assert_eq!(all["Плита"].1, "с первого\n");
+    assert_eq!(all["Плита (конфликт)"].1, "со второго\n");
+
+    // Удаление.
+    a.store.delete_note(note).unwrap();
+    a.store.delete_category(kitchen).unwrap();
+    a.sync();
+    b.sync();
+    assert_eq!(b.contents().into_keys().collect::<Vec<_>>(), ["Плита (конфликт)"]);
+    assert!(b.store.categories(b.project()).unwrap().is_empty());
+
+    // Выход отзывает сессию на сервере.
+    let refresh = a.tokens.load().unwrap().refresh;
+    a.remote.logout();
+    assert!(a.tokens.load().is_none());
+    let reused = ureq::post(format!("{server}/api/v1/auth/refresh"))
+        .header("Content-Type", "application/json")
+        .send(format!(r#"{{"refresh":"{refresh}"}}"#));
+    assert!(reused.is_err(), "старая сессия всё ещё работает");
+}
