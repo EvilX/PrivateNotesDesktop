@@ -5,6 +5,7 @@ use crate::dialogs::{
     ask_name, ask_project, choose_note_place, choose_parent, confirm, popup_menu,
 };
 use crate::editor::{Editor, EditorEvent};
+use crate::hotkeys::{self, Hotkey};
 use crate::i18n::lang;
 use crate::login::{self, Account};
 use crate::notes::{NoteAction, Notes, restore_selection};
@@ -287,28 +288,32 @@ impl Window {
             window.local_change();
         });
 
-        self.action("sync", &["<Control>r", "F5"], Self::kick);
-        self.action("new-note", &["<Control>n"], |w| w.note_action(NoteAction::New));
-        self.action("search", &["<Control>f"], |w| w.notes.focus_search());
-        self.action("redraw-dates", &[], |w| {
+        self.action("sync", Self::kick);
+        self.action("new-note", |w| w.note_action(NoteAction::New));
+        for place in 0..hotkeys::PROJECTS {
+            let name = Hotkey::Project(place).action();
+            self.action(&name, move |w| w.tabs.select(place));
+        }
+        self.action("search", |w| w.notes.focus_search());
+        self.action("redraw-dates", |w| {
             w.notes.redraw();
             w.reload();
         });
-        self.action("account", &[], Self::show_account);
-        self.action("settings", &["<Control>comma"], |w| {
+        self.action("account", Self::show_account);
+        self.action("settings", |w| {
             w.settings();
         });
-        self.action("about", &[], Self::about);
-        self.action("logout", &[], Self::ask_logout);
-        self.action("close", &["<Control>w", "<Control>q"], |w| w.window.close());
+        self.action("about", Self::about);
+        self.action("logout", Self::ask_logout);
+        self.action("close", |w| w.window.close());
 
-        self.action("zoom-in", &["<Control>plus", "<Control>equal", "<Control>KP_Add"], |w| {
+        self.action("zoom-in", |w| {
             w.zoom(palette::ZOOMS.into_iter().find(|zoom| *zoom > palette::zoom()));
         });
-        self.action("zoom-out", &["<Control>minus", "<Control>KP_Subtract"], |w| {
+        self.action("zoom-out", |w| {
             w.zoom(palette::ZOOMS.into_iter().rev().find(|zoom| *zoom < palette::zoom()));
         });
-        self.action("zoom-reset", &["<Control>0", "<Control>KP_0"], |w| w.zoom(Some(100)));
+        self.action("zoom-reset", |w| w.zoom(Some(100)));
         self.show_zoom();
 
         let this = self.this.clone();
@@ -362,7 +367,7 @@ impl Window {
         self.toast(&format!("{text}: {e}"));
     }
 
-    fn action(&self, name: &str, keys: &[&str], run: fn(&Window)) {
+    fn action(&self, name: &str, run: impl Fn(&Window) + 'static) {
         let action = gio::SimpleAction::new(name, None);
         let this = self.this.clone();
         action.connect_activate(move |_, _| {
@@ -371,7 +376,7 @@ impl Window {
             }
         });
         self.window.add_action(&action);
-        self.app.set_accels_for_action(&format!("win.{name}"), keys);
+        hotkeys::apply(&self.app, name);
     }
 
     fn ask_give_up(&self) {

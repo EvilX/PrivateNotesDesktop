@@ -152,6 +152,14 @@ impl Tabs {
         self.list.first_child().is_none()
     }
 
+    /// Выбирает вкладку по месту, считая с нуля.
+    pub fn select(&self, place: usize) {
+        let mut tabs = std::iter::successors(self.list.first_child(), |tab| tab.next_sibling());
+        if let Some(tab) = tabs.nth(place).and_downcast::<gtk::ToggleButton>() {
+            tab.set_active(true);
+        }
+    }
+
     pub fn show(&self, projects: &[Project], current: Option<Id>) {
         while let Some(tab) = self.list.first_child() {
             self.list.remove(&tab);

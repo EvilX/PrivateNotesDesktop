@@ -467,3 +467,125 @@ fn links_need_the_note_on_the_server() {
     assert!(wait(Duration::from_secs(12), told));
     f.application.windows()[0].close();
 }
+
+/// Клавиши проектов идут по порядку вкладок, меняются в настройках сразу и
+/// остаются после перезапуска.
+#[gtk::test]
+fn hotkeys_are_chosen_in_settings() {
+    use gtk::gdk::{Key, ModifierType as M};
+    use private_notes::hotkeys::{Hotkey, Refusal, accels, accept};
+    let mut f = start("Hotkeys", |store| {
+        for name in ["Дом", "Работа"] {
+            store.create_project(name).unwrap();
+        }
+    });
+    f.silent.take();
+    let window = f.application.windows()[0].clone().downcast::<adw::ApplicationWindow>().unwrap();
+    let pause = || wait(Duration::from_millis(500), || false);
+    let keys = |action: &str| -> Vec<String> {
+        let keys = f.application.accels_for_action(&format!("win.{action}"));
+        keys.into_iter().map(Into::into).collect()
+    };
+    assert_eq!(keys("new-note"), ["<Control>n"]);
+    assert_eq!(keys("sync"), ["<Control>r", "F5"]);
+    assert_eq!(
+        (keys("project-1"), keys("project-9")),
+        (vec!["<Alt>1".into()], vec!["<Alt>9".into()])
+    );
+    assert_eq!(keys("search"), ["<Control>f"]);
+
+    let active = |name: &str| {
+        let tab = by_tip(window.upcast_ref(), name).unwrap();
+        tab.downcast::<gtk::ToggleButton>().unwrap().is_active()
+    };
+    let run = |action: &str| {
+        gtk::prelude::WidgetExt::activate_action(&window, &format!("win.{action}"), None).unwrap();
+        pause();
+    };
+    assert!(active("Дом"));
+    run("project-2");
+    assert!(active("Работа") && !active("Дом"));
+    run("project-3");
+    assert!(active("Работа"));
+    run("project-1");
+    assert!(active("Дом"));
+
+    let none = M::empty();
+    let (ctrl, alt) = (M::CONTROL_MASK, M::ALT_MASK);
+    assert_eq!(accept(Key::N, ctrl | M::LOCK_MASK).unwrap(), "<Control>n");
+    assert_eq!(accept(Key::F2, none).unwrap(), "F2");
+    assert_eq!(accept(Key::n, none), Err(Refusal::NeedsModifier));
+    assert_eq!(accept(Key::N, M::SHIFT_MASK), Err(Refusal::NeedsModifier));
+    for (key, state) in [(Key::f, ctrl), (Key::b, ctrl), (Key::c, ctrl), (Key::F5, none)] {
+        assert_eq!(accept(key, state), Err(Refusal::Reserved));
+    }
+    assert_eq!(accept(Key::Left, ctrl), Err(Refusal::Reserved));
+
+    let settings = f.window.settings();
+    pause();
+    fn row(widget: &gtk::Widget, title: &str) -> Option<adw::ActionRow> {
+        if let Some(row) = widget.downcast_ref::<adw::ActionRow>().filter(|r| r.title() == title) {
+            return Some(row.clone());
+        }
+        let mut children = std::iter::successors(widget.first_child(), |w| w.next_sibling());
+        children.find_map(|child| row(&child, title))
+    }
+    let press = |title: &str, key: Key, state: M| {
+        row(settings.upcast_ref(), title).unwrap().emit_by_name::<()>("activated", &[]);
+        pause();
+        assert!(keys("new-note").is_empty() && keys("search").is_empty(), "клавиши не отключены");
+        let dialog = window.visible_dialog().unwrap();
+        let controllers = dialog.observe_controllers();
+        let controller = (0..controllers.n_items())
+            .filter_map(|i| controllers.item(i).and_downcast::<gtk::EventControllerKey>())
+            .find(|c| c.propagation_phase() == gtk::PropagationPhase::Capture)
+            .unwrap();
+        let args: [&dyn ToValue; 3] = [&key.into_glib(), &0u32, &state];
+        assert!(controller.emit_by_name::<bool>("key-pressed", &args));
+        pause();
+    };
+    use gtk::glib::translate::IntoGlib;
+    press("New Note", Key::m, ctrl);
+    assert_eq!(keys("new-note"), ["<Control>m"]);
+    assert_eq!(keys("search"), ["<Control>f"]);
+    assert_eq!(accels("new-note"), ["<Control>m"]);
+
+    // Отказ оставляет окно открытым, Esc ничего не меняет.
+    press("Refresh", Key::f, ctrl);
+    assert!(shown(&f, "already used by the app"));
+    window.visible_dialog().unwrap().close();
+    pause();
+    press("Refresh", Key::Escape, none);
+    assert_eq!(keys("sync"), ["<Control>r", "F5"]);
+    press("Refresh", Key::BackSpace, none);
+    assert_eq!(keys("sync"), ["F5"]);
+
+    // Занятое сочетание забирается только после согласия.
+    press("Project 2", Key::_1, alt);
+    assert_eq!((keys("project-1").len(), keys("project-2")), (1, vec!["<Alt>2".into()]));
+    let question = window.visible_dialog().unwrap().downcast::<adw::AlertDialog>().unwrap();
+    assert!(question.body().contains("Project 1"), "{}", question.body());
+    question.emit_by_name_with_details::<()>("response", "ok".into(), &[&"ok"]);
+    question.force_close();
+    pause();
+    assert!(keys("project-1").is_empty());
+    assert_eq!(keys("project-2"), ["<Alt>1"]);
+
+    fn button(widget: &gtk::Widget, text: &str) -> Option<gtk::Button> {
+        if let Some(b) = widget.downcast_ref::<gtk::Button>()
+            && b.label().is_some_and(|l| l == text)
+        {
+            return Some(b.clone());
+        }
+        let mut children = std::iter::successors(widget.first_child(), |w| w.next_sibling());
+        children.find_map(|child| button(&child, text))
+    }
+    button(settings.upcast_ref(), "Reset All").unwrap().emit_clicked();
+    assert!(Hotkey::all().all(|hotkey| hotkey.is_default()));
+    assert_eq!(
+        (keys("new-note"), keys("project-1")),
+        (vec!["<Control>n".into()], vec!["<Alt>1".into()])
+    );
+    settings.force_close();
+    window.close();
+}

@@ -24,6 +24,19 @@ const SAVE_RETRY: Duration = Duration::from_secs(10);
 const MAX_TITLE: i32 = 500;
 const MAX_TEXT: usize = 1_000_000;
 
+/// Сочетание и то, что оно делает.
+type Key = (&'static str, fn(&Editor));
+
+/// Клавиши, которые действуют в тексте заметки.
+pub const KEYS: [Key; 6] = [
+    ("<Control>b", |e| e.rich.toggle_style(|s| &mut s.bold)),
+    ("<Control>i", |e| e.rich.toggle_style(|s| &mut s.italic)),
+    ("<Control>k", Editor::ask_link),
+    ("<Control>z", Editor::undo),
+    ("<Control><Shift>z", Editor::redo),
+    ("<Control>y", Editor::redo),
+];
+
 type Listener = Box<dyn Fn(EditorEvent)>;
 
 pub enum EditorEvent {
@@ -214,12 +227,9 @@ impl Editor {
                 })),
             ));
         };
-        add("<Control>b", |e| e.rich.toggle_style(|s| &mut s.bold));
-        add("<Control>i", |e| e.rich.toggle_style(|s| &mut s.italic));
-        add("<Control>k", Editor::ask_link);
-        add("<Control>z", Editor::undo);
-        add("<Control><Shift>z", Editor::redo);
-        add("<Control>y", Editor::redo);
+        for (trigger, action) in KEYS {
+            add(trigger, action);
+        }
         self.view.add_controller(shortcuts);
 
         let click = gtk::GestureClick::new();

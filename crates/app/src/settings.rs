@@ -1,7 +1,7 @@
 //! Окно настроек.
 
 use crate::palette::{self, PALETTES, Palette};
-use crate::{dates, i18n, tr};
+use crate::{dates, hotkeys_page, i18n, tr};
 use adw::prelude::*;
 use gtk::glib;
 
@@ -36,6 +36,7 @@ pub fn show(
     let dialog = adw::PreferencesDialog::builder().title(tr!("Settings", "Настройки")).build();
     dialog.add(&page);
     dialog.add(&appearance(&dialog));
+    dialog.add(&hotkeys_page::build(&dialog));
 
     let weak = dialog.downgrade();
     language.connect_selected_notify(move |row| {
@@ -73,7 +74,7 @@ pub fn show(
     dialog
 }
 
-fn not_saved(dialog: &adw::PreferencesDialog, e: &glib::Error) {
+pub fn not_saved(dialog: &adw::PreferencesDialog, e: &glib::Error) {
     let text = tr!("Could not save the settings", "Не удалось сохранить настройки");
     dialog.add_toast(adw::Toast::new(&glib::markup_escape_text(&format!("{text}: {e}"))));
 }
