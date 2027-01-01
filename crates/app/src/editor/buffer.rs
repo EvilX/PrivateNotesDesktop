@@ -4,6 +4,7 @@
 //! записаны в имени тега, отдельных таблиц нет. Последняя строка буфера всегда
 //! пустая и в документ не входит: так у каждой строки документа есть перевод.
 
+use crate::palette;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use private_notes_core::markdown::{Block, Kind, Span, Style};
@@ -88,11 +89,11 @@ fn tag(buffer: &gtk::TextBuffer, name: &str) -> gtk::TextTag {
             tag.set_pixels_above_lines(12);
         }
         Some(Kind::Quote) => {
-            tag.set_left_margin(MARGIN + INDENT);
+            palette::indent(&tag, MARGIN, INDENT);
             tag.set_style(gtk::pango::Style::Italic);
         }
         Some(Kind::Item { level, checked, .. }) => {
-            tag.set_left_margin(MARGIN + INDENT * (level as i32 + 1));
+            palette::indent(&tag, MARGIN, INDENT * (level as i32 + 1));
             tag.set_pixels_above_lines(2);
             tag.set_pixels_below_lines(2);
             if checked == Some(true) {
@@ -120,7 +121,7 @@ fn tag(buffer: &gtk::TextBuffer, name: &str) -> gtk::TextTag {
                 tag.set_background_rgba(Some(&GREY));
             }
             _ if name.starts_with("l:") => {
-                crate::palette::color_link(&tag);
+                palette::color_link(&tag);
                 tag.set_underline(gtk::pango::Underline::Single);
             }
             _ => {}

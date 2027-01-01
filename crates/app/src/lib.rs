@@ -11,6 +11,7 @@ pub mod palette;
 pub mod secrets;
 pub mod settings;
 pub mod tabs;
+pub mod view_menu;
 pub mod window;
 
 pub const APP_ID: &str = "io.github.evilx.PrivateNotes";

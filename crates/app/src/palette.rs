@@ -1,4 +1,5 @@
-//! Палитры приложения. Цвета — из основных палитр терминала Ptyxis.
+//! Вид приложения: палитра, светлая или тёмная тема, масштаб заметки.
+//! Цвета — из основных палитр терминала Ptyxis.
 
 use crate::config;
 use adw::prelude::*;
@@ -25,6 +26,16 @@ pub struct Scheme {
 const DEFAULT: &str = "gnome";
 const KEY: &str = "palette";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Theme {
+    System,
+    Light,
+    Dark,
+}
+
+/// Масштаб текста заметки в процентах.
+pub const ZOOMS: [u32; 13] = [50, 60, 70, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+
 #[rustfmt::skip]
 pub const PALETTES: [Palette; 11] = [
 Palette { id: "campbell", name: "Campbell", light: Scheme { text: 0x777777, back: 0xf3f3f3, header: None, colors: [0xc50f1f, 0x13a10e, 0xc19c00, 0x0037da, 0x881798, 0x3a96dd] }, dark: Scheme { text: 0x777777, back: 0x0c0c0c, header: Some(0x202020), colors: [0xc50f1f, 0x13a10e, 0xc19c00, 0x0037da, 0x881798, 0x3a96dd] } },
@@ -42,9 +53,13 @@ Palette { id: "xterm", name: "XTerm", light: Scheme { text: 0x000000, back: 0xff
 
 thread_local! {
     static CURRENT: Cell<usize> = Cell::new(default());
+    static ZOOM: Cell<u32> = const { Cell::new(100) };
     static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     /// Теги ссылок: цвет текста в редакторе из CSS не взять.
     static LINKS: RefCell<Vec<glib::WeakRef<gtk::TextTag>>> = const { RefCell::new(Vec::new()) };
+    /// Теги с отступом, который растёт вместе с текстом: сам отступ и добавка к нему.
+    static INDENTS: RefCell<Vec<(glib::WeakRef<gtk::TextTag>, i32, i32)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 fn default() -> usize {
@@ -59,8 +74,68 @@ pub fn index() -> usize {
 pub fn load() {
     let id = config::get(KEY).unwrap_or_default();
     CURRENT.set(PALETTES.iter().position(|p| p.id == id).unwrap_or_else(default));
+    let theme = match config::get("theme").as_deref() {
+        Some("light") => Theme::Light,
+        Some("dark") => Theme::Dark,
+        _ => Theme::System,
+    };
+    let zoom = config::get("zoom").and_then(|zoom| zoom.parse().ok());
+    ZOOM.set(zoom.filter(|zoom| ZOOMS.contains(zoom)).unwrap_or(100));
+    show_theme(theme);
     apply();
     adw::StyleManager::default().connect_dark_notify(|_| apply());
+}
+
+pub fn theme() -> Theme {
+    match adw::StyleManager::default().color_scheme() {
+        adw::ColorScheme::ForceLight => Theme::Light,
+        adw::ColorScheme::ForceDark => Theme::Dark,
+        _ => Theme::System,
+    }
+}
+
+fn show_theme(theme: Theme) {
+    adw::StyleManager::default().set_color_scheme(match theme {
+        Theme::System => adw::ColorScheme::Default,
+        Theme::Light => adw::ColorScheme::ForceLight,
+        Theme::Dark => adw::ColorScheme::ForceDark,
+    });
+}
+
+/// Меняет тему сразу, даже если запомнить её не удалось.
+pub fn set_theme(theme: Theme) -> Result<(), glib::Error> {
+    show_theme(theme);
+    let name = match theme {
+        Theme::System => "system",
+        Theme::Light => "light",
+        Theme::Dark => "dark",
+    };
+    config::set("theme", name)
+}
+
+pub fn zoom() -> u32 {
+    ZOOM.get()
+}
+
+/// Меняет масштаб сразу, даже если запомнить его не удалось.
+pub fn set_zoom(zoom: u32) -> Result<(), glib::Error> {
+    ZOOM.set(zoom);
+    apply();
+    config::set("zoom", &zoom.to_string())
+}
+
+/// `pixels` при обычном размере, с учётом масштаба.
+pub fn zoomed(pixels: i32) -> i32 {
+    pixels * zoom() as i32 / 100
+}
+
+/// Отступ слева: `base` постоянный, `indent` зависит от масштаба.
+pub fn indent(tag: &gtk::TextTag, base: i32, indent: i32) {
+    tag.set_left_margin(base + zoomed(indent));
+    INDENTS.with_borrow_mut(|tags| {
+        tags.retain(|(tag, ..)| tag.upgrade().is_some());
+        tags.push((tag.downgrade(), base, indent));
+    });
 }
 
 /// Запоминает палитру и сразу перекрашивает все окна.
@@ -110,6 +185,13 @@ fn apply() {
             tag.set_foreground_rgba(Some(&color));
         }
     });
+    INDENTS.with_borrow(|tags| {
+        for (tag, base, indent) in tags {
+            if let Some(tag) = tag.upgrade() {
+                tag.set_left_margin(base + zoomed(*indent));
+            }
+        }
+    });
 }
 
 impl Palette {
@@ -137,6 +219,9 @@ impl Scheme {
 /// Цвета окон для выбранной палитры и карточки всех палитр для настроек.
 fn css(index: usize, dark: bool) -> String {
     let mut css = String::new();
+    let zoom = zoom() as f32 / 100.0;
+    let _ = writeln!(css, ".note-text {{ font-size: {}pt; }}", 11.0 * zoom);
+    let _ = writeln!(css, ".note-title {{ font-size: {}em; }}", 1.36 * zoom);
     let palette = &PALETTES[index];
     let s = palette.scheme(dark);
     if palette.id != DEFAULT {

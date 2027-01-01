@@ -293,3 +293,51 @@ fn palette_is_chosen_in_settings() {
     assert_eq!(palette::index(), dracula);
     f.application.windows()[0].close();
 }
+
+/// Тема и масштаб из меню действуют сразу и остаются после перезапуска.
+#[gtk::test]
+fn theme_and_zoom_are_in_the_menu() {
+    use private_notes::palette::{self, Theme};
+    let mut f = start("View", |store| {
+        let project = store.create_project("Дом").unwrap();
+        let note = store.create_note(project, None).unwrap();
+        store.save_note(note, "a", &"- пункт\n".repeat(200)).unwrap();
+    });
+    f.silent.take();
+    palette::load();
+    let window = f.application.windows()[0].clone();
+    let pause = || wait(Duration::from_millis(600), || false);
+    let button = |tip: &str| by_tip(window.upcast_ref(), tip).unwrap();
+    let text = find::<gtk::TextView>(window.upcast_ref()).unwrap();
+    let indent = || text.iter_location(&text.buffer().start_iter()).x();
+
+    let dark = button("Dark").downcast::<gtk::CheckButton>().unwrap();
+    assert!(button("Follow System").downcast::<gtk::CheckButton>().unwrap().is_active());
+    dark.set_active(true);
+    assert!(adw::StyleManager::default().is_dark());
+
+    let percent = button("Reset Zoom").downcast::<gtk::Button>().unwrap();
+    assert!(percent.label().unwrap() == "100%" && !percent.is_sensitive());
+    pause();
+    let editor = f.window.editor();
+    let buffer = text.buffer();
+    buffer.place_cursor(&buffer.iter_at_line(150).unwrap());
+    editor.scroll_to_cursor();
+    pause();
+    let (top, before) = (editor.top_line(), indent());
+    assert!(top > 50);
+    for _ in 0..20 {
+        gtk::prelude::WidgetExt::activate_action(&window, "win.zoom-in", None).unwrap_or(());
+    }
+    pause();
+    assert!(percent.label().unwrap() == "300%" && !button("Zoom In").is_sensitive());
+    assert!(indent() > before, "отступ списка не вырос");
+    assert!((editor.top_line() - top).abs() <= 1, "{top} -> {}", editor.top_line());
+
+    palette::load();
+    assert_eq!((palette::theme(), palette::zoom()), (Theme::Dark, 300));
+    percent.emit_clicked();
+    pause();
+    assert_eq!((palette::zoom(), indent()), (100, before));
+    window.close();
+}

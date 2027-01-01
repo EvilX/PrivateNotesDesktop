@@ -8,7 +8,7 @@ use crate::login::{self, Account};
 use crate::notes::{NoteAction, Notes, restore_selection};
 use crate::secrets::Keyring;
 use crate::tabs::{TabAction, Tabs};
-use crate::{APP_ID, app, conflict_suffix, settings, tr};
+use crate::{APP_ID, app, conflict_suffix, palette, settings, tr, view_menu};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use private_notes_core::http::{HttpRemote, TokenStore, Tokens};
@@ -39,6 +39,8 @@ pub struct Window {
     notes: Rc<Notes>,
     editor: Rc<Editor>,
     status: gtk::Label,
+    /// Масштаб в меню.
+    percent: RefCell<Option<gtk::Button>>,
     projects: RefCell<Vec<Project>>,
     project: Cell<Option<Id>>,
     filter: Cell<NoteFilter>,
@@ -132,6 +134,7 @@ impl Window {
                 }),
                 editor: Editor::new(store.clone()),
                 status: gtk::Label::new(None),
+                percent: RefCell::new(None),
                 projects: RefCell::default(),
                 project: Cell::new(
                     store.meta("project").ok().flatten().and_then(|id| id.parse().ok()),
@@ -180,9 +183,16 @@ impl Window {
         menu.append(Some(tr!("Settings", "Настройки")), Some("win.settings"));
         menu.append(Some(tr!("About", "О приложении")), Some("win.about"));
         menu.append(Some(tr!("Log Out…", "Выйти…")), Some("win.logout"));
+        let this = self.this.clone();
+        let (menu, percent) = view_menu::build(&menu, move |e| {
+            if let Some(window) = this.upgrade() {
+                window.view_not_saved(&e);
+            }
+        });
+        self.percent.replace(Some(percent));
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
-            .menu_model(&menu)
+            .popover(&menu)
             .primary(true)
             .tooltip_text(tr!("Menu", "Меню"))
             .build();
@@ -269,6 +279,15 @@ impl Window {
         self.action("logout", &[], Self::ask_logout);
         self.action("close", &["<Control>w", "<Control>q"], |w| w.window.close());
 
+        self.action("zoom-in", &["<Control>plus", "<Control>equal", "<Control>KP_Add"], |w| {
+            w.zoom(palette::ZOOMS.into_iter().find(|zoom| *zoom > palette::zoom()));
+        });
+        self.action("zoom-out", &["<Control>minus", "<Control>KP_Subtract"], |w| {
+            w.zoom(palette::ZOOMS.into_iter().rev().find(|zoom| *zoom < palette::zoom()));
+        });
+        self.action("zoom-reset", &["<Control>0", "<Control>KP_0"], |w| w.zoom(Some(100)));
+        self.show_zoom();
+
         let this = self.this.clone();
         gio::NetworkMonitor::default().connect_network_changed(move |_, available| {
             if let Some(window) = this.upgrade().filter(|_| available) {
@@ -288,6 +307,36 @@ impl Window {
             window.closing();
             glib::Propagation::Proceed
         });
+    }
+
+    fn zoom(&self, zoom: Option<u32>) {
+        let Some(zoom) = zoom.filter(|zoom| *zoom != palette::zoom()) else { return };
+        let saved = self.editor.keep_place(|| palette::set_zoom(zoom));
+        if let Err(e) = saved {
+            self.view_not_saved(&e);
+        }
+        self.show_zoom();
+    }
+
+    fn show_zoom(&self) {
+        let zoom = palette::zoom();
+        if let Some(percent) = &*self.percent.borrow() {
+            percent.set_label(&format!("{zoom}%"));
+        }
+        let enable = |name, enabled| {
+            let action = self.window.lookup_action(name);
+            if let Some(action) = action.and_downcast::<gio::SimpleAction>() {
+                action.set_enabled(enabled);
+            }
+        };
+        enable("zoom-in", palette::ZOOMS.last() != Some(&zoom));
+        enable("zoom-out", palette::ZOOMS.first() != Some(&zoom));
+        enable("zoom-reset", zoom != 100);
+    }
+
+    fn view_not_saved(&self, e: &glib::Error) {
+        let text = tr!("Could not save the settings", "Не удалось сохранить настройки");
+        self.toast(&format!("{text}: {e}"));
     }
 
     fn action(&self, name: &str, keys: &[&str], run: fn(&Window)) {

@@ -314,12 +314,18 @@ impl Editor {
 
     /// Перерисовывает открытую заметку, не сдвигая курсор и прокрутку.
     fn reshow(&self, blocks: &[Block]) {
+        self.keep_place(|| self.show(blocks, self.rich.cursor().offset()));
+    }
+
+    /// Выполняет `change`, после которого высота строк другая, и возвращает наверх
+    /// ту же строку.
+    pub fn keep_place<T>(&self, change: impl FnOnce() -> T) -> T {
         let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
         let (line, y) = self.view.line_at_y(self.view.visible_rect().y());
         let (line, shift) = (line.line(), scroll - y as f64);
-        self.show(blocks, self.rich.cursor().offset());
+        let result = change();
         if scroll <= 0.0 {
-            return;
+            return result;
         }
         // Высоту длинного текста GTK досчитывает несколько кадров, до этого дальше
         // посчитанного не прокрутить. scroll_to_mark не подходит: он едет к месту
@@ -331,7 +337,8 @@ impl Editor {
                 return glib::ControlFlow::Break;
             };
             let wanted = view.line_yrange(&line).0 as f64 + shift;
-            let settled = (a.value() - wanted).abs() < 1.0;
+            // В первых кадрах высота строк может быть ещё прежней.
+            let settled = frames.get() < 28 && (a.value() - wanted).abs() < 1.0;
             a.set_value(wanted);
             frames.set(frames.get() - 1);
             if settled || frames.get() == 0 {
@@ -340,6 +347,7 @@ impl Editor {
                 glib::ControlFlow::Continue
             }
         });
+        result
     }
 
     /// Запоминает заметку из базы как открытую. `shown` — что сейчас в редакторе.

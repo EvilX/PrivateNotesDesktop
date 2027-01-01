@@ -1,9 +1,10 @@
 //! Текстовое поле, которое рисует маркеры списков слева от пунктов.
 
 use super::buffer::{INDENT, line_kind};
+use crate::palette::zoomed;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
-use gtk::{glib, graphene};
+use gtk::{gdk, glib, graphene};
 use private_notes_core::markdown::Kind;
 
 mod imp {
@@ -26,11 +27,22 @@ mod imp {
         fn snapshot_layer(&self, layer: gtk::TextViewLayer, snapshot: gtk::Snapshot) {
             self.parent_snapshot_layer(layer, snapshot.clone());
             // В слое под текстом высота новых строк ещё не посчитана, и маркеры слиплись бы.
-            if layer != gtk::TextViewLayer::AboveText {
-                return;
-            }
             let view = self.obj();
             let visible = view.visible_rect();
+            if layer != gtk::TextViewLayer::AboveText {
+                // GTK перерисовывает только изменившееся, и верх букв прежнего размера
+                // оставался на экране. Невидимая заливка, которая зависит от масштаба,
+                // обновляет поле целиком.
+                let alpha = crate::palette::zoom() as f32 / 1_000_000.0;
+                let area = graphene::Rect::new(
+                    visible.x() as f32,
+                    visible.y() as f32,
+                    visible.width() as f32,
+                    visible.height() as f32,
+                );
+                snapshot.append_color(&gdk::RGBA::new(0.5, 0.5, 0.5, alpha), &area);
+                return;
+            }
             let (mut line, _) = view.line_at_y(visible.y());
             loop {
                 let location = view.iter_location(&line);
@@ -80,7 +92,7 @@ impl RichView {
         let (x, y) = self.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
         let (line, _) = self.line_at_y(y);
         let left = self.iter_location(&line).x();
-        let on_marker = (left - INDENT..left).contains(&x);
+        let on_marker = (left - zoomed(INDENT)..left).contains(&x);
         let checkbox = matches!(line_kind(&line), Kind::Item { checked: Some(_), .. });
         (on_marker && checkbox).then(|| line.line())
     }

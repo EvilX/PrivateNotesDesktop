@@ -19,7 +19,7 @@ pub fn run() -> glib::ExitCode {
     app.connect_startup(|_| {
         let css = gtk::CssProvider::new();
         css.load_from_string(
-            ".note-text { background: transparent; font-size: 11pt; }
+            ".note-text { background: transparent; }
              .note-title, .note-title:focus-within { background: none; outline: none; box-shadow: none;
                  padding: 12px 16px 4px; }
              .note-toolbar { padding: 4px 8px; }
@@ -31,6 +31,19 @@ pub fn run() -> glib::ExitCode {
              .drop-below > box { box-shadow: 0 3px @accent_bg_color; }
              .drop-above:drop(active), .drop-below:drop(active) { box-shadow: none; }
              .drop-inside { box-shadow: inset 0 0 0 2px @accent_bg_color; }
+             .themes { margin: 9px; }
+             .themes checkbutton { min-width: 44px; min-height: 44px; padding: 1px; border-radius: 9999px;
+                 background-clip: content-box; box-shadow: inset 0 0 0 1px @borders; }
+             .themes checkbutton:checked { box-shadow: inset 0 0 0 2px @accent_bg_color; }
+             .themes .system { background-image: linear-gradient(to bottom right, #fff 49.99%, #202020 50.01%); }
+             .themes .light { background-color: #fff; }
+             .themes .dark { background-color: #202020; }
+             .themes radio { min-width: 12px; min-height: 12px; padding: 2px; border: none;
+                 background: none; box-shadow: none; -gtk-icon-source: none;
+                 transform: translate(27px, 14px); }
+             .themes radio:checked { -gtk-icon-source: -gtk-icontheme('object-select-symbolic');
+                 background-color: @accent_bg_color; color: @accent_fg_color; }
+             .zoom { margin: 3px 9px; }
              .palettes { background: none; }
              .palettes > flowboxchild { padding: 2px; border-radius: 14px; background: none;
                  border: 2px solid transparent; }
