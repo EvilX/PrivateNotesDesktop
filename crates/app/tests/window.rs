@@ -742,3 +742,40 @@ fn restored_note_is_opened() {
     let saved = f.store.meta("project").unwrap().unwrap();
     assert_eq!(saved, f.store.projects().unwrap()[1].id.to_string());
 }
+
+/// Категорию уносят в другой проект: окно идёт следом, если она открыта.
+#[gtk::test]
+fn opened_category_is_followed_to_another_project() {
+    let f = start("Carry", |store| {
+        let home = store.create_project("Дом").unwrap();
+        store.create_project("Ранчо").unwrap();
+        let outer = store.create_category(home, None, "Кухня").unwrap();
+        store.create_category(home, None, "Сад").unwrap();
+        let note = store.create_note(home, Some(outer)).unwrap();
+        store.save_note(note, "Плита", "x\n").unwrap();
+    });
+    let projects = f.store.projects().unwrap();
+    let (home, away) = (projects[0].id, projects[1].id);
+    let window = f.application.windows()[0].clone();
+    let shown = |name: &str| {
+        let mut all = Vec::new();
+        labels(window.upcast_ref(), &mut all);
+        all.iter().any(|label| label == name)
+    };
+    let id = |name: &str| {
+        f.store.categories(home).unwrap().into_iter().find(|c| c.name == name).unwrap().id
+    };
+    // Открыты все заметки: проект остаётся прежним.
+    f.window.carry_category(id("Сад"), away, None);
+    wait(Duration::from_millis(300), || false);
+    assert!(!shown("Сад") && shown("Кухня"));
+
+    f.window.open_category(id("Кухня"));
+    wait(Duration::from_millis(300), || false);
+    let note = f.window.editor().note();
+    assert!(note.is_some());
+    f.window.carry_category(id("Кухня"), away, None);
+    assert!(wait(Duration::from_secs(3), || shown("Сад") && shown("Кухня")));
+    assert_eq!(f.window.editor().note(), note);
+    window.close();
+}

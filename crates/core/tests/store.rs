@@ -341,3 +341,32 @@ fn search_looks_in_every_project() {
     assert_eq!(find("гирлянд -шары"), ["Покупки"]);
     assert!(find("100%").is_empty() && find("  ").is_empty() && find("-").is_empty());
 }
+
+#[test]
+fn category_moves_to_another_project_with_its_contents() {
+    let (_dir, store) = open();
+    let home = store.create_project("Дом").unwrap();
+    let away = store.create_project("Дача").unwrap();
+    let outer = store.create_category(home, None, "Кухня").unwrap();
+    let inner = store.create_category(home, Some(outer), "Техника").unwrap();
+    let note = store.create_note(home, Some(inner)).unwrap();
+    let first = store.create_category(away, None, "Грядки").unwrap();
+    let second = store.create_category(away, Some(first), "Теплица").unwrap();
+
+    // Чужой родитель, глубже трёх уровней, проекта нет.
+    assert!(matches!(store.move_category(outer, away, Some(inner)), Err(Error::NotFound)));
+    assert!(matches!(store.move_category(outer, away, Some(second)), Err(Error::TooDeep)));
+    assert!(matches!(store.move_category(outer, Id::new_v4(), None), Err(Error::NotFound)));
+    assert_eq!(store.categories(home).unwrap().len(), 2);
+
+    store.move_category(outer, away, None).unwrap();
+    assert!(store.categories(home).unwrap().is_empty());
+    let top: Vec<_> =
+        store.categories(away).unwrap().into_iter().filter(|c| c.parent.is_none()).collect();
+    assert_eq!(top.last().unwrap().id, outer);
+    let info = store.note(note).unwrap().unwrap().info;
+    assert_eq!((info.project, info.category), (away, Some(inner)));
+    store.move_category(outer, away, Some(first)).unwrap();
+    let moved = store.categories(away).unwrap().into_iter().find(|c| c.id == outer).unwrap();
+    assert_eq!(moved.parent, Some(first));
+}

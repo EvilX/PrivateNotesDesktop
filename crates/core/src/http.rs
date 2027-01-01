@@ -539,11 +539,13 @@ impl Remote for HttpRemote {
     fn update_category(
         &self,
         id: ServerId,
+        project: ServerId,
         parent: Option<ServerId>,
         c: &Category,
     ) -> Result<(), RemoteError> {
-        self.json("PATCH", &format!("/categories/{id}"), category_json(parent, c))
-            .map(|_: RCategory| ())
+        let mut body = category_json(parent, c);
+        body["project"] = json!(project);
+        self.json("PATCH", &format!("/categories/{id}"), body).map(|_: RCategory| ())
     }
 
     fn delete_category(&self, id: ServerId) -> Result<(), RemoteError> {

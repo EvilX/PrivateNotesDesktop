@@ -46,6 +46,19 @@ impl State {
         ids
     }
 
+    /// Содержимое уходит вместе с категорией, версии заметок прежние.
+    fn carry(&mut self, id: ServerId, project: ServerId) {
+        let ids = self.subtree(id);
+        for c in self.categories.iter_mut().filter(|c| ids.contains(&c.id)) {
+            c.project = project;
+        }
+        for n in &mut self.notes {
+            if n.info.category.is_some_and(|c| ids.contains(&c)) {
+                n.info.project = project;
+            }
+        }
+    }
+
     fn check(&self, f: &NoteFields) -> Result<(), RemoteError> {
         let rejected =
             |code: &str| Err(RemoteError::Rejected { code: code.into(), detail: code.into() });
@@ -198,6 +211,13 @@ impl FakeRemote {
     }
 
     /// Перестановка с другого устройства.
+    /// Категорию унесли в другой проект, на верхний уровень.
+    pub fn carry_category(&self, id: ServerId, project: ServerId) {
+        let mut state = self.0.lock().unwrap();
+        state.categories.iter_mut().find(|c| c.id == id).unwrap().parent = None;
+        state.carry(id, project);
+    }
+
     pub fn place_category(&self, id: ServerId, parent: Option<ServerId>, sort: i64) {
         let mut state = self.0.lock().unwrap();
         let category = state.categories.iter_mut().find(|c| c.id == id).unwrap();
@@ -348,11 +368,19 @@ impl Remote for FakeRemote {
     fn update_category(
         &self,
         id: ServerId,
+        project: ServerId,
         parent: Option<ServerId>,
         c: &Category,
     ) -> Result<(), RemoteError> {
         self.call("update_category")?;
         let mut state = self.0.lock().unwrap();
+        let foreign = |p| !state.categories.iter().any(|c| c.id == p && c.project == project);
+        if !state.subtree(id).contains(&parent.unwrap_or_default()) && parent.is_some_and(foreign) {
+            return Err(RemoteError::Rejected {
+                code: "category_wrong_project".into(),
+                detail: String::new(),
+            });
+        }
         if parent.is_some_and(|p| state.subtree(id).contains(&p)) {
             return Err(RemoteError::Rejected {
                 code: "category_cycle".into(),
@@ -364,6 +392,7 @@ impl Remote for FakeRemote {
         category.name = c.name.clone();
         category.parent = parent;
         category.sort = c.sort.or(category.sort);
+        state.carry(id, project);
         Ok(())
     }
 

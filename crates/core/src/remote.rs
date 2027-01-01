@@ -121,7 +121,15 @@ pub trait Remote {
         parent: Option<ServerId>,
         c: &Category,
     ) -> Result<RCategory>;
-    fn update_category(&self, id: ServerId, parent: Option<ServerId>, c: &Category) -> Result<()>;
+    /// Другой `project` уносит категорию вместе с вложенными и заметками. Версии
+    /// заметок при этом не меняются.
+    fn update_category(
+        &self,
+        id: ServerId,
+        project: ServerId,
+        parent: Option<ServerId>,
+        c: &Category,
+    ) -> Result<()>;
     /// Вместе с содержимым.
     fn delete_category(&self, id: ServerId) -> Result<()>;
 

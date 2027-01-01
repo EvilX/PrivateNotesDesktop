@@ -360,6 +360,20 @@ fn set_sort(tx: &Transaction, table: Table, places: &[(Id, i64)]) -> Result<()> 
     Ok(())
 }
 
+/// Меняет проект категории со всем содержимым. Сервер сделает то же сам, поэтому
+/// вложенные и заметки отправлять не нужно: новый проект для них уже известный.
+fn change_project(tx: &Transaction, id: Id, project: Id) -> Result<()> {
+    for target in [
+        "category SET project = ?2 WHERE id",
+        "note SET project = ?2 WHERE category",
+        "note SET base_project = ?2 WHERE base_category",
+    ] {
+        let sql = format!("{SUBTREE} UPDATE {target} IN (SELECT id FROM tree)");
+        tx.execute(&sql, params![id, project])?;
+    }
+    Ok(())
+}
+
 /// Можно ли положить категорию `id` в `parent`: не в себя и не глубже трёх уровней.
 pub fn check_place(all: &[Category], id: Id, parent: Option<Id>) -> Result<()> {
     fn height(all: &[Category], id: Id) -> usize {
@@ -538,6 +552,37 @@ impl Store {
             }
             set_sort(&tx, Table::Category, &arrange(&others, id, index))?;
         }
+        Ok(tx.commit()?)
+    }
+
+    /// Уносит категорию с вложенными и заметками в проект `project`, внутрь `parent`.
+    /// Там она встаёт последней.
+    pub fn move_category(&self, id: Id, project: Id, parent: Option<Id>) -> Result<()> {
+        let tx = self.write()?;
+        let from: Id = tx
+            .query_row("SELECT project FROM category WHERE id = ? AND NOT deleted", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        if from == project {
+            drop(tx);
+            return self.place_category(id, parent, None);
+        }
+        tx.query_row("SELECT 1 FROM project WHERE id = ? AND NOT deleted", [project], |_| Ok(()))
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        let there = self.categories(project)?;
+        if parent.is_some_and(|parent| !there.iter().any(|c| c.id == parent)) {
+            return Err(Error::NotFound);
+        }
+        let others: Vec<_> =
+            there.iter().filter(|c| c.parent == parent).map(|c| (c.id, c.sort)).collect();
+        let all = [self.categories(from)?, there].concat();
+        check_place(&all, id, parent)?;
+        change_project(&tx, id, project)?;
+        tx.execute("UPDATE category SET parent = ?2 WHERE id = ?1", params![id, parent])?;
+        set_sort(&tx, Table::Category, &arrange(&others, id, others.len()))?;
         Ok(tx.commit()?)
     }
 

@@ -164,14 +164,57 @@ pub fn category_paths(categories: &[Category]) -> Vec<(Id, String)> {
     out
 }
 
-/// Категории с полными именами, первой идёт «Без категории».
+/// Категории с полными именами, первым идёт место вне категорий.
 type Places = Vec<(Option<Id>, String)>;
 
 /// Спрашивает проект и категорию в нём. `places` — все проекты с их категориями.
 pub fn choose_note_place(
     parent: &impl IsA<gtk::Widget>,
-    (heading, ok): (&str, &str),
+    titles: (&str, &str),
     places: Vec<(Project, Vec<Category>)>,
+    current: (Id, Option<Id>),
+    action: impl Fn(Id, Option<Id>) + 'static,
+) {
+    let options = places.into_iter().map(|(project, categories)| {
+        let mut options = vec![(None, tr!("No Category", "Без категории").to_owned())];
+        let paths = category_paths(&categories).into_iter();
+        options.extend(paths.map(|(id, path)| (Some(id), path)));
+        (project, options)
+    });
+    let title = tr!("Category", "Категория");
+    choose_place(parent, titles, title, options.collect(), current, action);
+}
+
+/// Спрашивает, куда перенести категорию: проект и место в нём.
+pub fn choose_category_place(
+    parent: &impl IsA<gtk::Widget>,
+    places: Vec<(Project, Vec<Category>)>,
+    category: &Category,
+    action: impl Fn(Id, Option<Id>) + 'static,
+) {
+    // Высоту ветки считают по всем категориям сразу: сама она в другом проекте.
+    let all: Vec<Category> = places.iter().flat_map(|(_, list)| list.clone()).collect();
+    let options = places.into_iter().map(|(project, categories)| {
+        let mut options = vec![(None, tr!("Top Level", "Верхний уровень").to_owned())];
+        let paths = category_paths(&categories).into_iter();
+        options.extend(
+            paths
+                .filter(|(target, _)| check_place(&all, category.id, Some(*target)).is_ok())
+                .map(|(target, path)| (Some(target), path)),
+        );
+        (project, options)
+    });
+    let titles = (tr!("Move Category", "Переместить категорию"), tr!("Move", "Переместить"));
+    let current = (category.project, category.parent);
+    let title = tr!("Into Category", "Внутрь категории");
+    choose_place(parent, titles, title, options.collect(), current, action);
+}
+
+fn choose_place(
+    parent: &impl IsA<gtk::Widget>,
+    (heading, ok): (&str, &str),
+    title: &str,
+    places: Vec<(Project, Places)>,
     (project, category): (Id, Option<Id>),
     action: impl Fn(Id, Option<Id>) + 'static,
 ) {
@@ -180,18 +223,9 @@ pub fn choose_note_place(
         .title(tr!("Project", "Проект"))
         .model(&gtk::StringList::new(&names))
         .build();
-    let categories = adw::ComboRow::builder().title(tr!("Category", "Категория")).build();
-    let options: Rc<Vec<(Id, Places)>> = Rc::new(
-        places
-            .iter()
-            .map(|(project, categories)| {
-                let mut options = vec![(None, tr!("No Category", "Без категории").to_owned())];
-                let paths = category_paths(categories).into_iter();
-                options.extend(paths.map(|(id, path)| (Some(id), path)));
-                (project.id, options)
-            })
-            .collect(),
-    );
+    let categories = adw::ComboRow::builder().title(title).build();
+    let options: Rc<Vec<(Id, Places)>> =
+        Rc::new(places.into_iter().map(|(project, options)| (project.id, options)).collect());
     let fill = {
         let (options, categories) = (options.clone(), categories.clone());
         move |row: &adw::ComboRow| {
@@ -302,47 +336,6 @@ pub fn choose_note(
             action(note);
         }
     });
-    dialog.present(Some(parent));
-}
-
-/// Куда можно вложить категорию `id`.
-pub fn choose_parent(
-    parent: &impl IsA<gtk::Widget>,
-    categories: &[Category],
-    id: Id,
-    action: impl Fn(Option<Id>) + 'static,
-) {
-    let mut options = vec![(None, tr!("Top Level", "Верхний уровень").to_owned())];
-    let paths = category_paths(categories).into_iter();
-    options.extend(
-        paths
-            .filter(|(target, _)| check_place(categories, id, Some(*target)).is_ok())
-            .map(|(target, path)| (Some(target), path)),
-    );
-    let current = categories.iter().find(|c| c.id == id).and_then(|c| c.parent);
-    let heading = tr!("Move Category", "Переместить категорию");
-    choose_place(parent, heading, options, current, move |target| {
-        // Тот же родитель — место среди соседей не меняется.
-        if target != current {
-            action(target);
-        }
-    });
-}
-
-fn choose_place(
-    parent: &impl IsA<gtk::Widget>,
-    heading: &str,
-    options: Vec<(Option<Id>, String)>,
-    current: Option<Id>,
-    action: impl Fn(Option<Id>) + 'static,
-) {
-    let names: Vec<&str> = options.iter().map(|(_, name)| name.as_str()).collect();
-    let list = gtk::DropDown::from_strings(&names);
-    list.set_selected(options.iter().position(|(id, _)| *id == current).unwrap_or(0) as u32);
-    let dialog = dialog(heading, None, tr!("Move", "Переместить"));
-    dialog.set_extra_child(Some(&list));
-    dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
-    on_ok(&dialog, move || action(options[list.selected() as usize].0));
     dialog.present(Some(parent));
 }
 

@@ -1,6 +1,6 @@
 //! Очередь отправки и применение данных сервера.
 
-use super::{Error, Id, Result, SUBTREE, Store, category, image_type, project};
+use super::{Error, Id, Result, SUBTREE, Store, category, change_project, image_type, project};
 use crate::markdown::replace_target;
 use crate::remote::*;
 use crate::store::{Category, Project};
@@ -180,7 +180,9 @@ impl Store {
              FROM category c JOIN project p ON p.id = c.project
              LEFT JOIN category parent ON parent.id = c.parent
              WHERE c.dirty AND NOT c.deleted AND c.error IS NULL AND p.server_id IS NOT NULL
-               AND (c.parent IS NULL OR parent.server_id IS NOT NULL)",
+               AND (c.parent IS NULL OR parent.server_id IS NOT NULL)
+             -- Сначала переносы: новую вкладывают туда, где родитель уже на месте.
+             ORDER BY c.server_id IS NULL",
         )?;
         let list = query.query_map([], |r| {
             Ok(CategoryToSend {
@@ -718,30 +720,49 @@ impl Store {
             Some(server) => local_id(&tx, Table::Category, server)?,
             None => None,
         };
+        // Родителя здесь могли уже унести: вложенная остаётся с ним, пока это не отправлено.
+        let project = match parent {
+            Some(id) => {
+                tx.query_row("SELECT project FROM category WHERE id = ?", [id], |r| r.get(0))?
+            }
+            None => project,
+        };
         let mut changed = 0;
-        if local_id(&tx, Table::Category, c.id)?.is_none() {
-            changed += tx.execute(
+        let Some(id) = local_id(&tx, Table::Category, c.id)? else {
+            tx.execute(
                 "INSERT INTO category (id, server_id, project, parent, name, color, icon, sort)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 params![Id::new_v4(), c.id, project, parent, c.name, c.color, c.icon, c.sort],
             )?;
-        } else {
-            // Здесь могли переставить категории навстречу: в себя вложить нельзя, место
-            // решит следующая отправка.
-            changed += tx.execute(
+            tx.commit()?;
+            return Ok(true);
+        };
+        // Здесь могли переставить категории навстречу: в себя вложить нельзя, место
+        // решит следующая отправка.
+        let (moved, carried): (bool, bool) = tx
+            .query_row(
                 &format!(
-                    "{SUBTREE} UPDATE category SET parent = ?2 WHERE id = ?1 AND NOT dirty
-                     AND parent IS NOT ?2 AND (?2 IS NULL OR ?2 NOT IN (SELECT id FROM tree))"
+                    "{SUBTREE} SELECT parent IS NOT ?2, project IS NOT ?3 FROM category
+                 WHERE id = ?1 AND NOT dirty AND (?2 IS NULL OR ?2 NOT IN (SELECT id FROM tree))"
                 ),
-                params![local_id(&tx, Table::Category, c.id)?, parent],
-            )?;
-            changed += tx.execute(
-                "UPDATE category SET name = ?2, color = ?3, icon = ?4, sort = ?5
+                params![id, parent, project],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        if carried {
+            change_project(&tx, id, project)?;
+        }
+        if moved {
+            tx.execute("UPDATE category SET parent = ?2 WHERE id = ?1", params![id, parent])?;
+        }
+        changed += (moved || carried) as usize;
+        changed += tx.execute(
+            "UPDATE category SET name = ?2, color = ?3, icon = ?4, sort = ?5
                  WHERE server_id = ?1 AND NOT dirty
                    AND (name, color, icon, sort) IS NOT (?2, ?3, ?4, ?5)",
-                params![c.id, c.name, c.color, c.icon, c.sort],
-            )?;
-        }
+            params![c.id, c.name, c.color, c.icon, c.sort],
+        )?;
         tx.commit()?;
         Ok(changed > 0)
     }

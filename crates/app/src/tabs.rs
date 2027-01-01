@@ -15,6 +15,8 @@ pub enum TabAction {
     Select(Id),
     /// Поставить проект на место, считая без него самого.
     Place(Id, usize),
+    /// Категорию открытого проекта бросили на вкладку другого.
+    PutCategory(Id, Id),
     Menu(Id, gtk::ToggleButton, Option<(f64, f64)>),
 }
 
@@ -197,14 +199,21 @@ impl Tabs {
             dragging::source(&tab, move || Some(Item::Project(id)));
             let ids: Vec<Id> = projects.iter().map(|p| p.id).collect();
             let this = self.this.clone();
+            let weak = tab.downgrade();
             dragging::target(
                 &tab,
                 true,
                 move |item, _| {
                     let other = matches!(item, Item::Project(dragged) if dragged != id);
-                    Zones { before: other, inside: false, after: other }
+                    // Тянут всегда категорию открытого проекта.
+                    let inside = matches!(item, Item::Category(_))
+                        && weak.upgrade().is_some_and(|tab| !tab.is_active());
+                    Zones { before: other, inside, after: other }
                 },
                 move |item, zone| {
+                    if let (Some(tabs), Item::Category(category)) = (this.upgrade(), item) {
+                        return (tabs.listener)(TabAction::PutCategory(category, id));
+                    }
                     let Item::Project(dragged) = item else { return };
                     let place =
                         ids.iter().filter(|other| **other != dragged).position(|o| *o == id);

@@ -2,7 +2,8 @@
 
 use crate::categories::{Categories, CategoryAction};
 use crate::dialogs::{
-    ask_name, ask_project, choose_note, choose_note_place, choose_parent, confirm, popup_menu,
+    ask_name, ask_project, choose_category_place, choose_note, choose_note_place, confirm,
+    popup_menu,
 };
 use crate::editor::{Editor, EditorEvent};
 use crate::files::{FileEvent, Files};
@@ -21,7 +22,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use private_notes_core::http::{HttpRemote, TokenStore, Tokens};
 use private_notes_core::remote::{RAttachment, Remote, ServerId};
-use private_notes_core::store::{self, Id, NoteFilter, Pending, Project, Store};
+use private_notes_core::store::{self, Category, Id, NoteFilter, Pending, Project, Store};
 use private_notes_core::worker::{Event, Worker};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -132,6 +133,9 @@ impl Window {
                     match action {
                         TabAction::Select(id) => window.select_project(id),
                         TabAction::Place(id, place) => window.place_project(id, place),
+                        TabAction::PutCategory(id, project) => {
+                            window.carry_category(id, project, None)
+                        }
                         TabAction::Menu(id, tab, at) => window.project_menu(&tab, at, id),
                     }
                 }),
@@ -1017,6 +1021,36 @@ impl Window {
         );
     }
 
+    /// Все проекты с их категориями.
+    fn places(&self) -> Option<Vec<(Project, Vec<Category>)>> {
+        let projects = self.projects.borrow().clone();
+        let places = projects.into_iter().map(|project| {
+            self.store.categories(project.id).map(|categories| (project, categories))
+        });
+        self.check(places.collect())
+    }
+
+    pub fn open_category(&self, id: Id) {
+        self.category_action(CategoryAction::Select(NoteFilter::Category(id)));
+    }
+
+    /// Уносит категорию в другой проект. Если открыта она сама или вложенная в неё,
+    /// окно переходит следом.
+    pub fn carry_category(&self, id: Id, project: Id, parent: Option<Id>) {
+        self.editor.flush();
+        if self.check(self.store.move_category(id, project, parent)).is_none() {
+            return;
+        }
+        if let NoteFilter::Category(opened) = self.filter.get()
+            && self.store.categories(project).is_ok_and(|all| all.iter().any(|c| c.id == opened))
+        {
+            self.project.set(Some(project));
+            // Вкладки перестроятся и покажут новый проект.
+            self.projects.borrow_mut().clear();
+        }
+        self.local_change();
+    }
+
     fn category_action(&self, action: CategoryAction) {
         let Some(project) = self.project.get() else { return };
         match action {
@@ -1057,11 +1091,23 @@ impl Window {
                 self.local_change();
             }
             CategoryAction::Move(id) => {
-                let Some(categories) = self.check(self.store.categories(project)) else { return };
-                let place = self.later(move |w, parent: &Option<Id>| {
-                    w.category_action(CategoryAction::Place(id, *parent, None));
+                let Some(places) = self.places() else { return };
+                let all = places.iter().flat_map(|(_, categories)| categories);
+                let Some(category) = all.into_iter().find(|c| c.id == id).cloned() else { return };
+                let place = self.later(move |w, (target, parent): &(Id, Option<Id>)| {
+                    if *target == project {
+                        w.category_action(CategoryAction::Place(id, *parent, None));
+                    } else {
+                        w.carry_category(id, *target, *parent);
+                    }
                 });
-                choose_parent(&self.window, &categories, id, move |parent| place(&parent));
+                let current = (category.project, category.parent);
+                choose_category_place(&self.window, places, &category, move |project, parent| {
+                    // То же место: порядок среди соседей не меняется.
+                    if (project, parent) != current {
+                        place(&(project, parent));
+                    }
+                });
             }
             CategoryAction::Rename(id) => {
                 let categories = self.store.categories(project).unwrap_or_default();
@@ -1130,11 +1176,7 @@ impl Window {
             NoteAction::SettingsNotSaved(e) => self.view_not_saved(&e),
             NoteAction::Move(id) => {
                 let Some(Some(note)) = self.check(self.store.note(id)) else { return };
-                let projects = self.projects.borrow().clone();
-                let places = projects.into_iter().map(|project| {
-                    self.store.categories(project.id).map(|categories| (project, categories))
-                });
-                let Some(places) = self.check(places.collect()) else { return };
+                let Some(places) = self.places() else { return };
                 let change = self.later(move |w, (project, category): &(Id, Option<Id>)| {
                     w.editor.flush();
                     w.check(w.store.move_note(id, *project, *category));

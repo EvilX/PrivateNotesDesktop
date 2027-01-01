@@ -3,7 +3,7 @@
 
 use crate::remote::{RNote, RNoteInfo, Remote, RemoteError, ServerId};
 use crate::store::{self, Id, Store, Table};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -100,7 +100,8 @@ impl Cycle<'_> {
                 Refusal::Later
             }
             Err(RemoteError::Rejected { code, detail })
-                if code == "category_cycle" || code == "category_too_deep" =>
+                if ["category_cycle", "category_too_deep", "category_wrong_project"]
+                    .contains(&code.as_str()) =>
             {
                 Refusal::BadPlace(detail)
             }
@@ -207,9 +208,9 @@ impl Cycle<'_> {
                 None => self
                     .split(|r| r.create_category(item.project, item.parent, c))?
                     .map(|created| created.id),
-                Some(server) => {
-                    self.split(|r| r.update_category(server, item.parent, c))?.map(|()| server)
-                }
+                Some(server) => self
+                    .split(|r| r.update_category(server, item.project, item.parent, c))?
+                    .map(|()| server),
             };
             if matches!(result, Err(Refusal::BadPlace(_))) && item.server_id.is_some() {
                 refused.push(c.id);
@@ -361,7 +362,8 @@ impl Cycle<'_> {
             self.changed(self.store.apply_project(project)?);
         }
 
-        let mut categories: HashMap<ServerId, HashSet<ServerId>> = HashMap::new();
+        // Общий список: унесённая в другой проект категория не исчезла.
+        let (mut listed, mut categories) = (Vec::new(), HashSet::new());
         for project in &projects {
             let list = match self.split(|r| r.categories(project.id))? {
                 Ok(list) => list,
@@ -371,7 +373,8 @@ impl Cycle<'_> {
             for category in &list {
                 self.changed(self.store.apply_category(category)?);
             }
-            categories.insert(project.id, list.iter().map(|c| c.id).collect());
+            listed.push(project.id);
+            categories.extend(list.iter().map(|c| c.id));
         }
 
         self.pull_notes()?;
@@ -383,8 +386,8 @@ impl Cycle<'_> {
                 (self.on_change)();
             }
         }
-        for (project, alive) in &categories {
-            self.changed(self.store.categories_gone(*project, alive)?);
+        for project in listed {
+            self.changed(self.store.categories_gone(project, &categories)?);
         }
         Ok(())
     }

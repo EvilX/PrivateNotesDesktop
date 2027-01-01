@@ -146,6 +146,26 @@ fn two_devices_agree() {
     let top: Vec<_> = order(&b).1.into_iter().filter(|c| c.0.is_none()).map(|c| c.1).collect();
     assert_eq!(top, ["Сад", "Кухня"]);
     assert!(order(&b).1.contains(&(Some("Сад".into()), "Техника".into())));
+
+    // Категория уходит в другой проект вместе с вложенной и её заметкой, потом обратно.
+    a.store.move_category(garden, second, None).unwrap();
+    a.sync();
+    b.sync();
+    let named =
+        |name: &str| b.store.projects().unwrap().into_iter().find(|p| p.name == name).unwrap().id;
+    let (home, work) = (named("Дом"), named("Работа"));
+    assert_eq!(b.store.notes(work, NoteFilter::All).unwrap()[0].title, "Плита");
+    assert!(b.store.notes(home, NoteFilter::All).unwrap().is_empty());
+    let moved = b.store.categories(work).unwrap();
+    assert_eq!(moved.len(), 2);
+    let top = moved.iter().find(|c| c.parent.is_none()).unwrap().id;
+    b.store.move_category(top, home, None).unwrap();
+    b.sync();
+    a.sync();
+    assert_eq!(a.store.categories(project).unwrap().len(), 3);
+    let back = a.store.note(note).unwrap().unwrap().info;
+    assert_eq!((back.project, back.category), (project, Some(devices)));
+
     a.store.place_category(devices, Some(kitchen), None).unwrap();
     a.store.delete_category(garden).unwrap();
     a.store.delete_project(second).unwrap();

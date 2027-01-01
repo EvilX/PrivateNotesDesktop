@@ -853,3 +853,133 @@ fn restored_note_returns_here() {
     assert_eq!(device.notes().len(), 1);
     assert_eq!(device.store.local_note(server).unwrap(), Some(device.note_id("t")));
 }
+
+/// Два проекта; в «Доме» Кухня / Техника с заметкой «t».
+fn two_projects() -> (Device, FakeRemote, [uuid::Uuid; 5]) {
+    let remote = FakeRemote::new();
+    let home = remote.add_project("Дом");
+    let away = remote.add_project("Ранчо");
+    let outer = remote.add_category(home, None, "Кухня");
+    let inner = remote.add_category(home, Some(outer), "Техника");
+    let note = remote.add_note(home, Some(inner), "t", "старый");
+    let device = Device::new();
+    device.sync(&remote);
+    (device, remote, [home, away, outer, inner, note])
+}
+
+fn project_named(device: &Device, name: &str) -> Id {
+    device.store.projects().unwrap().into_iter().find(|p| p.name == name).unwrap().id
+}
+
+fn category_named(device: &Device, project: &str, name: &str) -> Option<Id> {
+    let all = device.store.categories(project_named(device, project)).unwrap();
+    all.into_iter().find(|c| c.name == name).map(|c| c.id)
+}
+
+#[test]
+fn category_moved_here_moves_on_the_server() {
+    let (device, remote, [_, away, outer, inner, note]) = two_projects();
+    let (kitchen, ranch) =
+        (category_named(&device, "Дом", "Кухня").unwrap(), project_named(&device, "Ранчо"));
+    let local = device.note_id("t");
+    // Вместе с переносом: правка внутри, удаление внутри и новая вложенная.
+    let doomed = device.store.create_note(device.project(), Some(kitchen)).unwrap();
+    device.store.save_note(doomed, "лишняя", "x").unwrap();
+    device.sync(&remote);
+    device.store.save_note(local, "t", "новый").unwrap();
+    device.store.delete_note(doomed).unwrap();
+    device.store.move_category(kitchen, ranch, None).unwrap();
+    device.store.create_category(ranch, Some(kitchen), "Посуда").unwrap();
+    device.sync(&remote);
+
+    let all = remote.all_categories();
+    assert!(all.iter().all(|c| c.project == away), "{all:?}");
+    assert_eq!(all.len(), 3);
+    assert_eq!(all.iter().find(|c| c.id == inner).unwrap().parent, Some(outer));
+    let on_server = remote.note(note).unwrap();
+    assert_eq!((on_server.info.project, on_server.info.category), (away, Some(inner)));
+    assert_eq!(on_server.text, "новый");
+    assert_eq!(remote.all_notes().len(), 1, "удалённая не вернулась");
+    assert_eq!(device.notes(), [pair("t", "новый")]);
+    assert_eq!(device.store.pending().unwrap().count, 0);
+    remote.clear_calls();
+    device.sync(&remote);
+    assert!(!remote.calls().iter().any(|c| c.starts_with("update")), "{:?}", remote.calls());
+}
+
+#[test]
+fn category_moved_there_moves_here() {
+    let (device, remote, [_, away, outer, _, note]) = two_projects();
+    let (kitchen, local) = (category_named(&device, "Дом", "Кухня").unwrap(), device.note_id("t"));
+    device.store.save_note(local, "t", "мой").unwrap();
+    remote.carry_category(outer, away);
+    device.sync(&remote);
+    // Те же строки: выбранная категория и открытая заметка остаются на месте.
+    assert_eq!(category_named(&device, "Ранчо", "Кухня"), Some(kitchen));
+    assert!(category_named(&device, "Ранчо", "Техника").is_some());
+    assert_eq!(category_named(&device, "Дом", "Кухня"), None);
+    let info = device.store.note(local).unwrap().unwrap().info;
+    assert_eq!(info.project, project_named(&device, "Ранчо"));
+    assert_eq!(device.notes(), [pair("t", "мой")]);
+    assert_eq!(remote.note(note).unwrap().text, "мой");
+    assert_eq!(device.store.pending().unwrap().count, 0);
+}
+
+/// Категорию унесли из проекта и удалили его: она должна остаться.
+#[test]
+fn moved_category_survives_the_old_project() {
+    let (device, remote, [home, away, outer, _, note]) = two_projects();
+    remote.carry_category(outer, away);
+    remote.remove_project(home);
+    device.sync(&remote);
+    assert!(category_named(&device, "Ранчо", "Техника").is_some());
+    assert_eq!(device.notes(), [pair("t", "старый")]);
+
+    let (device, remote, [home, _, outer, ..]) = two_projects();
+    let kitchen = category_named(&device, "Дом", "Кухня").unwrap();
+    device.store.move_category(kitchen, project_named(&device, "Ранчо"), None).unwrap();
+    device.store.delete_project(project_named(&device, "Дом")).unwrap();
+    device.sync(&remote);
+    assert!(remote.all_categories().iter().any(|c| c.id == outer && c.project != home));
+    assert_eq!(remote.all_notes().len(), 1);
+    let _ = note;
+}
+
+/// Сервер места не принял: категория возвращается туда, где она на сервере.
+#[test]
+fn refused_category_move_is_undone() {
+    let (device, remote, [home, ..]) = two_projects();
+    let kitchen = category_named(&device, "Дом", "Кухня").unwrap();
+    device.store.move_category(kitchen, project_named(&device, "Ранчо"), None).unwrap();
+    for _ in 0..3 {
+        let code = "category_too_deep".into();
+        remote.fail_next("update_category", RemoteError::Rejected { code, detail: "".into() });
+    }
+    device.sync(&remote);
+    assert_eq!(category_named(&device, "Дом", "Кухня"), Some(kitchen));
+    assert!(category_named(&device, "Дом", "Техника").is_some());
+    assert_eq!(device.note_id("t"), device.note_id("t"));
+    assert!(remote.all_categories().iter().all(|c| c.project == home));
+    assert_eq!(device.store.pending().unwrap().count, 0);
+}
+
+/// Обе категории уносят разом, и вложенная может уйти раньше новой хозяйки.
+#[test]
+fn categories_moved_into_each_other_across_projects() {
+    let (device, remote, [home, away, ..]) = two_projects();
+    remote.add_category(home, None, "Альфа");
+    device.sync(&remote);
+    let ranch = project_named(&device, "Ранчо");
+    let (kitchen, alpha) = (
+        category_named(&device, "Дом", "Кухня").unwrap(),
+        category_named(&device, "Дом", "Альфа").unwrap(),
+    );
+    device.store.move_category(alpha, ranch, None).unwrap();
+    device.store.move_category(kitchen, ranch, Some(alpha)).unwrap();
+    device.sync(&remote);
+    let all = remote.all_categories();
+    let find = |name: &str| all.iter().find(|c| c.name == name).unwrap();
+    assert!(all.iter().all(|c| c.project == away));
+    assert_eq!(find("Кухня").parent, Some(find("Альфа").id));
+    assert_eq!(device.store.pending().unwrap().count, 0);
+}
