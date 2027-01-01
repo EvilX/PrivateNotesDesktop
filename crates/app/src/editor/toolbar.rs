@@ -16,6 +16,7 @@ pub struct Toolbar {
     /// Маркированный, нумерованный, чекбоксы, цитата.
     blocks: [gtk::ToggleButton; 4],
     markdown: gtk::ToggleButton,
+    table: gtk::ToggleButton,
     /// Всё, чему нечего делать в исходнике.
     formatting: Vec<gtk::Widget>,
     /// Кнопки меняет сам редактор, а не пользователь.
@@ -123,7 +124,7 @@ impl Toolbar {
                 if let Some(editor) = editor.upgrade()
                     && !updating.get()
                 {
-                    editor.rich().set_kind(&kind_of(kinds.selected()));
+                    editor.active().set_kind(&kind_of(kinds.selected()));
                     editor.focus_text();
                 }
             }
@@ -147,7 +148,7 @@ impl Toolbar {
                 if let Some(editor) = editor.upgrade()
                     && !updating.get()
                 {
-                    action(editor.rich(), button.is_active());
+                    action(&editor.active(), button.is_active());
                     editor.focus_text();
                 }
             });
@@ -196,6 +197,21 @@ impl Toolbar {
         styles.iter().for_each(|b| bar.append(b));
         bar.append(&separator());
         blocks.iter().for_each(|b| bar.append(b));
+        let table = gtk::ToggleButton::builder()
+            .icon_name("notes-table-symbolic")
+            .tooltip_text(tr!("Table", "Таблица"))
+            .focus_on_click(false)
+            .css_classes(["flat"])
+            .build();
+        table.update_property(&[gtk::accessible::Property::Label(tr!("Table", "Таблица"))]);
+        let shown = editor.clone();
+        table.connect_toggled(move |_| {
+            if let Some(editor) = shown.upgrade() {
+                editor.show_table_bar();
+                editor.focus_text();
+            }
+        });
+        bar.append(&table);
         bar.append(&separator());
 
         let button = |icon: &str, tip: &str, action: fn(&Editor)| {
@@ -246,7 +262,8 @@ impl Toolbar {
             .hscrollbar_policy(gtk::PolicyType::External)
             .child(&bar)
             .build();
-        let toolbar = Toolbar { root, kinds, styles, blocks, markdown, formatting, updating };
+        let toolbar =
+            Toolbar { root, kinds, styles, blocks, markdown, table, formatting, updating };
         toolbar.set_markdown(false);
         toolbar
     }
@@ -266,6 +283,11 @@ impl Toolbar {
         self.formatting.iter().for_each(|widget| widget.set_visible(!on));
     }
 
+    /// Нажата ли кнопка инструментов таблицы.
+    pub fn wants_table(&self) -> bool {
+        self.table.is_active()
+    }
+
     pub fn widget(&self) -> &gtk::Widget {
         self.root.upcast_ref()
     }
@@ -274,6 +296,9 @@ impl Toolbar {
     pub fn update(&self, rich: &RichBuffer) {
         self.updating.set(true);
         let kind = rich.current_kind();
+        // В ячейке бывает только обычный абзац.
+        self.kinds.set_sensitive(!rich.is_cell());
+        self.blocks.iter().for_each(|button| button.set_sensitive(!rich.is_cell()));
         self.kinds.set_selected(match &kind {
             Kind::Heading(level) => (*level as u32).min(HEADINGS),
             Kind::Code { .. } | Kind::Raw => HEADINGS + 1,

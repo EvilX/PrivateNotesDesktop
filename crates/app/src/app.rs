@@ -2,10 +2,11 @@
 
 use crate::login::Account;
 use crate::window::Window;
-use crate::{APP_ID, files, i18n, login, palette, tr};
+use crate::{APP_ID, files, i18n, login, palette, placement, tr};
 use adw::prelude::*;
-use gtk::glib;
+use gtk::{gio, glib};
 use private_notes_core::store::{self, Store};
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -14,11 +15,27 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn run() -> glib::ExitCode {
-    gtk::gio::resources_register_include!("app.gresource")
-        .expect("ресурсы собраны вместе с программой");
+    gio::resources_register_include!("app.gresource").expect("ресурсы собраны вместе с программой");
     i18n::load();
+    placement::prefer_x11();
     let app = adw::Application::builder().application_id(APP_ID).build();
-    app.connect_startup(|_| {
+    app.add_main_option(
+        NEW_NOTE,
+        glib::Char::from(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        tr!("Create a new note", "Создать новую заметку"),
+        None,
+    );
+    app.connect_handle_local_options(|app, options| {
+        // Если программа уже открыта, действие выполнит она.
+        if options.contains(NEW_NOTE) && app.register(gio::Cancellable::NONE).is_ok() {
+            app.activate_action(NEW_NOTE, None);
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    app.connect_startup(|app| {
+        add_actions(app);
         styles();
         palette::load();
     });
@@ -26,7 +43,42 @@ pub fn run() -> glib::ExitCode {
     app.run()
 }
 
+/// Действие меню значка в доке и ключ запуска для него.
+const NEW_NOTE: &str = "new-note";
+
+thread_local!(
+    /// Заметку попросили, когда окна ещё не было.
+    static WANTS_NOTE: Cell<bool> = const { Cell::new(false) }
+);
+
+/// Действия, которые вызывают снаружи окна.
+pub fn add_actions(app: &adw::Application) {
+    let action = gio::SimpleAction::new(NEW_NOTE, None);
+    let app_ = app.downgrade();
+    action.connect_activate(move |_, _| {
+        if let Some(app) = app_.upgrade() {
+            WANTS_NOTE.set(!new_note(&app));
+        }
+    });
+    app.add_action(&action);
+}
+
+/// `false`, если главного окна нет.
+fn new_note(app: &adw::Application) -> bool {
+    let windows = app.windows().into_iter().filter_map(|w| w.dynamic_cast::<gio::ActionMap>().ok());
+    match windows.filter_map(|w| w.lookup_action(NEW_NOTE)).next() {
+        Some(action) => {
+            action.activate(None);
+            true
+        }
+        None => false,
+    }
+}
+
 pub fn styles() {
+    let display = gtk::gdk::Display::default().expect("activate приходит после открытия дисплея");
+    // Сам GTK ищет значки по имени приложения, а у быстрых заметок оно другое.
+    gtk::IconTheme::for_display(&display).add_resource_path("/io/github/evilx/PrivateNotes/icons");
     let css = gtk::CssProvider::new();
     css.load_from_string(
             ".note-text { background: transparent; }
@@ -35,6 +87,17 @@ pub fn styles() {
              .note-toolbar { padding: 4px 8px; }
              .note-toolbar button { min-width: 30px; min-height: 30px; padding: 2px 4px; }
              .note-toolbar separator { margin: 6px 3px; }
+             .table-toolbar { background: alpha(currentColor, 0.04);
+                 border-top: 1px solid alpha(currentColor, 0.1); }
+             .note-cell, .note-cell > text { background: transparent; }
+             .in-table { caret-color: transparent; }
+             .note-cell { caret-color: currentColor; }
+             .note-cell-header { font-weight: bold; }
+             .table-sizes { border-spacing: 3px; }
+             .table-sizes button { min-width: 24px; min-height: 24px; padding: 0; border-radius: 4px;
+                 background: none; border: 1px solid alpha(currentColor, 0.25); box-shadow: none; }
+             .table-sizes button.chosen { border-color: @accent_bg_color;
+                 background: alpha(@accent_bg_color, 0.2); }
              .drop-left { box-shadow: inset 3px 0 @accent_bg_color; border-radius: 0; }
              .drop-right { box-shadow: inset -3px 0 @accent_bg_color; border-radius: 0; }
              .drop-above > box { box-shadow: 0 -3px @accent_bg_color; }
@@ -73,7 +136,7 @@ pub fn styles() {
              .tree-arrow { min-width: 20px; min-height: 20px; padding: 0; }",
         );
     gtk::style_context_add_provider_for_display(
-        &gtk::gdk::Display::default().expect("activate приходит после открытия дисплея"),
+        &display,
         &css,
         gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
@@ -101,8 +164,14 @@ pub fn start(app: &adw::Application, store: Rc<Store>) {
     match account(&store) {
         Some(account) => {
             Window::show(app, store, account, None);
+            if WANTS_NOTE.take() {
+                new_note(app);
+            }
         }
-        None => show_login(app, store),
+        None => {
+            WANTS_NOTE.set(false);
+            show_login(app, store)
+        }
     }
 }
 

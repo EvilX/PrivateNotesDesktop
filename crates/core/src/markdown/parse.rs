@@ -1,5 +1,5 @@
-use super::{Block, Kind, LINE_BREAK, Source, Span, Style, plain_spans};
-use pulldown_cmark::{CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag};
+use super::{Align, Block, Kind, LINE_BREAK, Source, Span, Style, Table, plain_spans};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag};
 use std::ops::Range;
 
 struct Node<'a> {
@@ -190,6 +190,30 @@ fn pieces(text: &str, node: &Node) -> Option<Vec<Piece>> {
             }
             Some(out)
         }
+        Event::Start(Tag::Table(align)) => {
+            let align: Vec<Align> = align
+                .iter()
+                .map(|align| match align {
+                    Alignment::None => Align::None,
+                    Alignment::Left => Align::Left,
+                    Alignment::Center => Align::Center,
+                    Alignment::Right => Align::Right,
+                })
+                .collect();
+            let mut rows = Vec::new();
+            for row in &node.children {
+                if cells(&text[row.range.clone()]) > align.len() {
+                    return None;
+                }
+                let mut cells = Vec::new();
+                for cell in &row.children {
+                    cells.push(spans(&cell.children)?);
+                }
+                cells.resize(align.len(), Vec::new());
+                rows.push(cells);
+            }
+            one(Kind::Table(Table { align, rows }), Vec::new())
+        }
         Event::Start(Tag::List(_)) => {
             let mut out = Vec::new();
             list(text, node, 0, &mut out)?;
@@ -197,6 +221,32 @@ fn pieces(text: &str, node: &Node) -> Option<Vec<Piece>> {
         }
         _ => None,
     }
+}
+
+/// Сколько ячеек записано в строке таблицы: лишние парсер отбрасывает.
+fn cells(row: &str) -> usize {
+    let row = row.trim();
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let mut count = 1;
+    let mut escaped = false;
+    for (i, c) in row.char_indices() {
+        if c == '|' && !escaped && i + 1 < row.len() {
+            count += 1;
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    count
+}
+
+/// Перенос строки в ячейке записывают как `<br>`.
+fn read_breaks(node: &mut Node) {
+    if let Event::InlineHtml(html) = &node.event {
+        let tag = html.to_ascii_lowercase().replace(' ', "");
+        if tag == "<br>" || tag == "<br/>" {
+            node.event = Event::HardBreak;
+        }
+    }
+    node.children.iter_mut().for_each(read_breaks);
 }
 
 fn raw(text: &str, start: usize, end: usize) -> Piece {
@@ -217,7 +267,12 @@ pub fn parse(text: &str) -> Vec<Block> {
     // Определения ссылок парсер не выдаёт событиями, но терять их нельзя.
     let definitions: Vec<Range<usize>> =
         events.reference_definitions().iter().map(|(_, def)| def.span.clone()).collect();
-    let roots = nodes(&mut events);
+    let mut roots = nodes(&mut events);
+    for node in &mut roots {
+        if let Event::Start(Tag::Table(_)) = node.event {
+            read_breaks(node);
+        }
+    }
 
     let mut out: Vec<Piece> = Vec::new();
     let mut end = 0;

@@ -112,3 +112,23 @@ fn dates_follow_the_locale() {
     assert!(month_first("11/25/2033") && month_first("2033年11月25日"));
     assert!(!month_first("25/11/33") && !month_first("25.11.2033"));
 }
+
+#[test]
+fn window_returns_to_a_visible_place() {
+    use private_notes::placement::on_screen;
+    let screens = [(0, 30, 1920, 1050), (1920, 0, 1280, 1024)];
+    let size = (1000, 700);
+    for (saved, place) in [
+        ((100, 200), Some((100, 200))),
+        ((2000, 100), Some((2000, 100))),
+        // Часть окна за краем.
+        ((-300, 600), Some((0, 380))),
+        ((2900, -50), Some((2200, 0))),
+        // Этот экран отключили.
+        ((4000, 100), None),
+    ] {
+        assert_eq!(on_screen(saved, size, &screens), place, "{saved:?}");
+    }
+    assert_eq!(on_screen((50, 40), (3000, 2000), &screens[..1]), Some((0, 30)));
+    assert_eq!(on_screen((0, 0), size, &[]), None);
+}

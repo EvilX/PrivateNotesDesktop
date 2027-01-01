@@ -71,6 +71,18 @@ impl Picture {
         let _ = (imp.image.set(image.clone()), imp.limit.set(limit));
         picture
     }
+
+    /// Та же картинка для поля другой ширины.
+    pub fn with_limit(&self, limit: Rc<Cell<i32>>) -> Self {
+        let imp = self.imp();
+        let picture: Self = glib::Object::new();
+        picture.imp().width.set(imp.width.get());
+        if let Some(image) = imp.image.get() {
+            let _ = picture.imp().image.set(image.clone());
+        }
+        let _ = picture.imp().limit.set(limit);
+        picture
+    }
 }
 
 /// Картинка из адреса `attachment:<id>`. Картинки с чужих сайтов не загружаются:

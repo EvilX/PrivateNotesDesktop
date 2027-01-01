@@ -16,8 +16,8 @@ use crate::secrets::Keyring;
 use crate::tabs::{TabAction, Tabs};
 use crate::trash::{self, Restored, Trash};
 use crate::{
-    APP_ID, account, app, conflict_suffix, dates, files, palette, quick, schedule, settings,
-    shares, tr, view_menu,
+    APP_ID, account, app, conflict_suffix, dates, files, palette, placement, quick, schedule,
+    settings, shares, tr, view_menu,
 };
 use adw::prelude::*;
 use gtk::{gio, glib};
@@ -251,6 +251,7 @@ impl Window {
         window.build();
         window.reload();
         window.start_worker(tokens);
+        window.restore_place();
         window.window.present();
         window
     }
@@ -526,13 +527,46 @@ impl Window {
         );
     }
 
+    /// Возвращает окно туда, где его закрыли.
+    fn restore_place(&self) {
+        let meta = |key| self.store.meta(key).ok().flatten();
+        let maximized = meta("maximized").is_some();
+        let place = meta("position").and_then(|place| {
+            let (x, y) = place.split_once(' ')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        });
+        let put = move |window: &adw::ApplicationWindow| {
+            let size = (window.width(), window.height());
+            let screens = placement::screens(window);
+            if let Some(at) = place.and_then(|place| placement::on_screen(place, size, &screens)) {
+                placement::move_to(window, at);
+            }
+        };
+        // Сначала место, потом на весь экран: к этому месту окно вернётся, если его свернуть
+        // до обычного размера.
+        placement::place(&self.window, put, move |window| {
+            if maximized {
+                window.maximize();
+            }
+        });
+    }
+
     fn closing(&self) {
+        let maximized = self.window.is_maximized();
+        // У развёрнутого окна остаётся место, с которого его развернули.
+        if app::account(&self.store).is_some()
+            && !maximized
+            && let Some((x, y)) = placement::position(&self.window)
+        {
+            let _ = self.store.set_meta("position", Some(&format!("{x} {y}")));
+        }
         let (width, height) = self.window.default_size();
         // После выхода из аккаунта база уже стёрта, и писать в неё нечего.
         if app::account(&self.store).is_some() {
             for (key, value) in [
                 ("width", Some(width.to_string())),
                 ("height", Some(height.to_string())),
+                ("maximized", maximized.then(|| "1".to_owned())),
                 ("categories_width", Some(self.outer.position().to_string())),
                 ("notes_width", Some(self.inner.position().to_string())),
                 ("project", self.project.get().map(|id| id.to_string())),

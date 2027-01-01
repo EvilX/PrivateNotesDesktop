@@ -9,10 +9,9 @@ use crate::editor::{Editor, EditorEvent};
 use crate::i18n::lang;
 use crate::login::Account;
 use crate::secrets::Keyring;
-use crate::{APP_ID, config, conflict_suffix, files, i18n, palette, tr};
+use crate::{APP_ID, config, conflict_suffix, files, i18n, palette, placement, tr};
 use adw::prelude::*;
-use gdk4_x11::{X11Display, X11Monitor, X11Surface};
-use gtk::{gdk, gio, glib};
+use gtk::{gio, glib};
 use private_notes_core::http::{HttpRemote, TokenStore};
 use private_notes_core::store::{self, Category, Id, NoteFilter, Project, Store};
 use private_notes_core::worker::{Event, Schedule, Worker};
@@ -146,10 +145,7 @@ pub fn draft_dir() -> PathBuf {
 pub fn run() -> glib::ExitCode {
     gio::resources_register_include!("app.gresource").expect("ресурсы собраны вместе с программой");
     i18n::load();
-    // В Wayland программа не выбирает место своего окна, поэтому сначала X11.
-    gdk::set_allowed_backends("x11,*");
-    // По этому имени рабочий стол находит значок.
-    glib::set_prgname(Some(APP_ID));
+    placement::prefer_x11();
     let app = adw::Application::builder().application_id(format!("{APP_ID}.Quick")).build();
     app.connect_startup(|app| {
         app::styles();
@@ -401,27 +397,7 @@ impl Quick {
     // Место на экране.
 
     fn place_window(&self) {
-        if !WidgetExt::display(&self.window).is::<X11Display>() {
-            return;
-        }
-        // Пока окно не на своём месте, его не видно: иначе оно бы прыгнуло.
-        self.window.set_opacity(0.0);
-        let frames = Cell::new(0);
-        self.window.add_tick_callback(move |window, _| {
-            // Сначала оконный менеджер ставит окно сам.
-            frames.set(frames.get() + 1);
-            match frames.get() {
-                3 => move_window(window),
-                6 => {
-                    // Размер мог уточниться после первого показа.
-                    move_window(window);
-                    window.set_opacity(1.0);
-                    return glib::ControlFlow::Break;
-                }
-                _ => {}
-            }
-            glib::ControlFlow::Continue
-        });
+        placement::place(&self.window, move_window, |_| ());
     }
 
     // Вложения.
@@ -693,25 +669,8 @@ fn tell_app() -> bool {
 }
 
 fn move_window(window: &adw::ApplicationWindow) {
-    let Some(surface) = window.surface().and_downcast::<X11Surface>() else { return };
-    let Ok(display) = WidgetExt::display(window).downcast::<X11Display>() else { return };
-    let Some(monitor) = display.monitor_at_surface(&surface).and_downcast::<X11Monitor>() else {
-        return;
-    };
-    let area = monitor.workarea();
-    let (_, corner) = CORNERS[corner()];
-    let (x, y) = position(
-        corner,
-        (area.x(), area.y(), area.width(), area.height()),
-        (window.width(), window.height()),
-    );
-    // Тень окна входит в его поверхность.
-    let (left, top) = window.surface_transform();
-    let scale = surface.scale_factor();
-    let (x, y) = ((x - left as i32) * scale, (y - top as i32) * scale);
-    // SAFETY: дисплей и окно живы, вызов идёт из потока GTK.
-    unsafe {
-        x11::xlib::XMoveWindow(display.xdisplay().cast(), surface.xid(), x, y);
-        x11::xlib::XFlush(display.xdisplay().cast());
+    if let Some(area) = placement::screen(window) {
+        let (_, corner) = CORNERS[corner()];
+        placement::move_to(window, position(corner, area, (window.width(), window.height())));
     }
 }

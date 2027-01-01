@@ -1,6 +1,7 @@
 //! Текстовое поле, которое рисует маркеры списков слева от пунктов.
 
 use super::buffer::{INDENT, line_kind};
+use super::table::TableView;
 use crate::palette::zoomed;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
@@ -14,12 +15,14 @@ mod imp {
 
     pub struct RichView {
         pub image_limit: Rc<Cell<i32>>,
+        /// Размер поля в таблице задаёт она сама.
+        pub cell: Cell<bool>,
     }
 
     impl Default for RichView {
         fn default() -> Self {
             // Пока поле не на экране, его ширина неизвестна.
-            Self { image_limit: Rc::new(Cell::new(i32::MAX)) }
+            Self { image_limit: Rc::new(Cell::new(i32::MAX)), cell: Cell::new(false) }
         }
     }
 
@@ -32,11 +35,25 @@ mod imp {
 
     impl ObjectImpl for RichView {}
     impl WidgetImpl for RichView {
+        fn measure(&self, orientation: gtk::Orientation, size: i32) -> (i32, i32, i32, i32) {
+            let measured = self.parent_measure(orientation, size);
+            if self.cell.get() { (1, 1, -1, -1) } else { measured }
+        }
+
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             // До раскладки: при новой ширине GTK пересчитывает все строки, и картинки
             // сразу получают нужный размер.
             let view = self.obj();
-            self.image_limit.set((width - view.left_margin() - view.right_margin()).max(1));
+            let limit = (width - view.left_margin() - view.right_margin()).max(1);
+            if self.image_limit.replace(limit) != limit && !self.cell.get() {
+                // Менять размер дочерних виджетов прямо во время раскладки нельзя.
+                let view = view.downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(view) = view.upgrade() {
+                        view.tables().iter().for_each(TableView::refit);
+                    }
+                });
+            }
             self.parent_size_allocate(width, height, baseline);
         }
     }
@@ -103,6 +120,19 @@ glib::wrapper! {
 impl RichView {
     pub fn new(buffer: &gtk::TextBuffer) -> Self {
         glib::Object::builder().property("buffer", buffer).build()
+    }
+
+    /// Поле ячейки таблицы.
+    pub fn cell(buffer: &gtk::TextBuffer) -> Self {
+        let view = Self::new(buffer);
+        view.imp().cell.set(true);
+        view
+    }
+
+    fn tables(&self) -> Vec<TableView> {
+        std::iter::successors(self.first_child(), |widget| widget.next_sibling())
+            .filter_map(|widget| widget.downcast().ok())
+            .collect()
     }
 
     /// Ширина, в которую должны помещаться картинки.

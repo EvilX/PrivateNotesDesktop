@@ -10,7 +10,12 @@ Categories=GNOME;GTK;Office;
 Keywords=notes;markdown;offline;
 Keywords[ru]=заметки;записи;markdown;
 StartupNotify=true
-Actions=quick;
+Actions=new-note;quick;
+
+[Desktop Action new-note]
+Name=Create New Note
+Name[ru]=Создать новую заметку
+Exec=private-notes --new-note
 
 [Desktop Action quick]
 Name=Quick Note

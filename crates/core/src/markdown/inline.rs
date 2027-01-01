@@ -210,6 +210,25 @@ pub fn normalize(spans: &[Span], single_line: bool) -> Vec<Span> {
     out
 }
 
+/// Содержимое ячейки таблицы. Нечётное число `\` перед `|` в коде внутри таблицы
+/// не записать: текст важнее, поэтому такой отрезок перестаёт быть кодом.
+pub fn normalize_cell(spans: &[Span]) -> Vec<Span> {
+    let mut spans = normalize(spans, false);
+    let mut changed = false;
+    for span in &mut spans {
+        if let Span::Text { text, style } = span
+            && style.code
+            && text.match_indices('|').any(|(at, _)| {
+                text[..at].bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 1
+            })
+        {
+            style.code = false;
+            changed = true;
+        }
+    }
+    if changed { normalize(&spans, false) } else { spans }
+}
+
 /// Способ записи. Первый самый читаемый, следующие нужны редким сочетаниям.
 #[derive(Debug, Clone, Copy)]
 pub struct Strategy {

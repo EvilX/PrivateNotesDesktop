@@ -20,7 +20,7 @@ else
   install -Dm755 target/release/private-notes "${files[0]}"
   install -Dm644 "data/$id.desktop" "${files[1]}"
   # Полный путь: ~/.local/bin не всегда есть в PATH графической сессии.
-  sed -i "s|^Exec=.*|Exec=\"$prefix/bin/private-notes\"|" "${files[1]}"
+  sed -i "s|^Exec=private-notes|Exec=\"$prefix/bin/private-notes\"|" "${files[1]}"
   install -Dm644 "data/$id.metainfo.xml" "${files[2]}"
   install -Dm644 "data/$id.svg" "${files[3]}"
   install -Dm644 "data/$id-symbolic.svg" "${files[4]}"

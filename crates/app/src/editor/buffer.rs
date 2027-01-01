@@ -4,10 +4,14 @@
 //! записаны в имени тега, отдельных таблиц нет. Последняя строка буфера всегда
 //! пустая и в документ не входит: так у каждой строки документа есть перевод.
 
+use super::images::Picture;
+use super::table::{self, TableView};
 use crate::palette;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use private_notes_core::markdown::{Block, Kind, Span, Style, split_alt};
+use private_notes_core::markdown::{
+    Block, Kind, LINE_BREAK, Span, Style, Table, render, split_alt,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -41,6 +45,7 @@ fn kind_name(kind: &Kind, serial: u32) -> Option<String> {
         ),
         // Номер отличает соседние блоки кода друг от друга.
         Kind::Code { lang } => format!("k:c:{serial}:{lang}"),
+        Kind::Table(_) => format!("k:t:{serial}"),
         Kind::Raw => format!("k:r:{serial}"),
     })
 }
@@ -63,6 +68,8 @@ fn parse_kind(name: &str) -> Option<Kind> {
             }
         }
         ("c", _, Some(lang)) => Kind::Code { lang: lang.into() },
+        // Содержимое хранит сама таблица, см. `table`.
+        ("t", ..) => Kind::Table(Table::default()),
         ("r", ..) => Kind::Raw,
         _ => return None,
     })
@@ -100,6 +107,10 @@ fn tag(buffer: &gtk::TextBuffer, name: &str) -> gtk::TextTag {
             if checked == Some(true) {
                 tag.set_foreground_rgba(Some(&gdk::RGBA::new(0.5, 0.5, 0.5, 1.0)));
             }
+        }
+        Some(Kind::Table(_)) => {
+            tag.set_pixels_above_lines(8);
+            tag.set_pixels_below_lines(8);
         }
         Some(kind @ (Kind::Code { .. } | Kind::Raw)) => {
             tag.set_family(Some("monospace"));
@@ -279,24 +290,86 @@ fn new_name(kind: &Kind) -> Option<String> {
     kind_name(kind, SERIAL.get())
 }
 
-pub fn load(buffer: &gtk::TextBuffer, blocks: &[Block], images: Images) {
+const TABLE_KEY: &str = "private-notes-table";
+
+fn insert_table(
+    buffer: &gtk::TextBuffer,
+    at: &mut gtk::TextIter,
+    table: &Table,
+    images: Images,
+) -> gtk::TextChildAnchor {
+    let anchor = buffer.create_child_anchor(at);
+    // SAFETY: под этим ключом всегда лежит `TableView`, см. `table_of`.
+    unsafe { anchor.set_data(TABLE_KEY, TableView::new(table, images)) };
+    anchor
+}
+
+pub fn table_of(anchor: &gtk::TextChildAnchor) -> Option<TableView> {
+    // SAFETY: тип задан в `insert_table`, данные живут вместе с местом в тексте.
+    unsafe { anchor.data::<TableView>(TABLE_KEY).map(|table| table.as_ref().clone()) }
+}
+
+/// Таблица на строке и место перед ней.
+fn line_table(line: &gtk::TextIter) -> Option<(gtk::TextIter, TableView)> {
+    if !matches!(line_kind(line), Kind::Table(_)) {
+        return None;
+    }
+    let mut at = line_start(line);
+    loop {
+        if let Some(table) = at.child_anchor().and_then(|anchor| table_of(&anchor)) {
+            return Some((at, table));
+        }
+        if at.ends_line() || !at.forward_char() {
+            return None;
+        }
+    }
+}
+
+/// Слишком большая таблица остаётся исходником.
+fn table_source(block: &Block) -> Option<String> {
+    match &block.kind {
+        Kind::Table(table) if !table::fits(table) => {
+            let text = match &block.source {
+                Some(source) => source.text.clone(),
+                None => render(std::slice::from_ref(block)),
+            };
+            Some(text.trim_end().replace("\r\n", "\n"))
+        }
+        _ => None,
+    }
+}
+
+/// Возвращает места таблиц.
+pub fn load(
+    buffer: &gtk::TextBuffer,
+    blocks: &[Block],
+    images: Images,
+) -> Vec<gtk::TextChildAnchor> {
+    let mut tables = Vec::new();
     buffer.set_text("");
     let mut at = buffer.end_iter();
     for block in blocks {
         let start = at.offset();
-        if is_plain(&block.kind) {
+        let source = table_source(block);
+        let kind = if source.is_some() { &Kind::Raw } else { &block.kind };
+        if let Some(source) = source {
+            buffer.insert(&mut at, &source);
+        } else if is_plain(kind) {
             buffer.insert(&mut at, &block.plain());
+        } else if let Kind::Table(table) = kind {
+            tables.push(insert_table(buffer, &mut at, table, images));
         } else {
             for span in &block.spans {
                 insert_span(buffer, &mut at, span, images);
             }
         }
         buffer.insert(&mut at, "\n");
-        if let Some(name) = new_name(&block.kind) {
+        if let Some(name) = new_name(kind) {
             buffer.apply_tag(&tag(buffer, &name), &buffer.iter_at_offset(start), &at);
         }
     }
     buffer.place_cursor(&buffer.start_iter());
+    tables
 }
 
 fn read_spans(start: &gtk::TextIter, end: &gtk::TextIter) -> Vec<Span> {
@@ -331,6 +404,10 @@ fn read_spans(start: &gtk::TextIter, end: &gtk::TextIter) -> Vec<Span> {
     spans
 }
 
+fn table_block(table: &TableView) -> Block {
+    Block { kind: Kind::Table(table.read()), spans: Vec::new(), source: None }
+}
+
 pub fn read(buffer: &gtk::TextBuffer) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     let mut previous: Option<glib::GString> = None;
@@ -354,7 +431,10 @@ pub fn read(buffer: &gtk::TextBuffer) -> Vec<Block> {
                 let spans = if text.is_empty() { vec![] } else { vec![span] };
                 blocks.push(Block { kind, spans, source: None });
             }
+        } else if let Some((_, table)) = line_table(&line) {
+            blocks.push(table_block(&table));
         } else {
+            let kind = if matches!(kind, Kind::Table(_)) { Kind::Paragraph } else { kind };
             blocks.push(Block { kind, spans: read_spans(&line, &end), source: None });
         }
         previous = name;
@@ -375,16 +455,31 @@ pub struct RichBuffer {
     command: Cell<bool>,
     /// Вид строки, который должен пережить удаление через границу строк.
     joined: RefCell<Option<Option<glib::GString>>>,
+    tables: RefCell<Vec<gtk::TextChildAnchor>>,
+    /// Есть только у ячейки таблицы: ширина, в которую помещаются её картинки. В ячейке
+    /// один абзац, и последней пустой строки у неё нет.
+    limit: Option<Rc<Cell<i32>>>,
 }
 
 impl RichBuffer {
     pub fn new() -> Rc<Self> {
+        Self::build(None)
+    }
+
+    /// Для ячейки таблицы.
+    pub fn cell(limit: Rc<Cell<i32>>) -> Rc<Self> {
+        Self::build(Some(limit))
+    }
+
+    fn build(limit: Option<Rc<Cell<i32>>>) -> Rc<Self> {
         let rich = Rc::new(RichBuffer {
             buffer: new_buffer(),
             quiet: Cell::new(false),
             typing: RefCell::new(None),
             command: Cell::new(false),
             joined: RefCell::new(None),
+            tables: RefCell::new(Vec::new()),
+            limit,
         });
         let weak = Rc::downgrade(&rich);
         rich.buffer.connect_local("insert-text", true, {
@@ -466,12 +561,149 @@ impl RichBuffer {
     }
 
     pub fn load(&self, blocks: &[Block], images: Images) {
-        self.quietly(|| load(&self.buffer, blocks, images));
+        let tables = self.quietly(|| load(&self.buffer, blocks, images));
+        *self.tables.borrow_mut() = tables;
         *self.typing.borrow_mut() = None;
+    }
+
+    pub fn is_cell(&self) -> bool {
+        self.limit.is_some()
+    }
+
+    /// Картинка ячейки не шире столбца.
+    fn fit(&self, image: gdk::Paintable) -> gdk::Paintable {
+        match (&self.limit, image.downcast_ref::<Picture>()) {
+            (Some(limit), Some(picture)) => picture.with_limit(limit.clone()).upcast(),
+            _ => image,
+        }
+    }
+
+    pub fn fill_cell(&self, spans: &[Span], images: Images) {
+        self.quietly(|| {
+            self.buffer.set_text("");
+            for span in spans {
+                let images = |alt: &str, target: &str| images(alt, target).map(|i| self.fit(i));
+                insert_span(&self.buffer, &mut self.buffer.end_iter(), span, &images);
+            }
+            self.buffer.place_cursor(&self.buffer.start_iter());
+        });
+    }
+
+    pub fn read_cell(&self) -> Vec<Span> {
+        read_spans(&self.buffer.start_iter(), &self.buffer.end_iter())
+    }
+
+    /// Таблицы по порядку.
+    pub fn tables(&self) -> Vec<(gtk::TextChildAnchor, TableView)> {
+        self.tables.borrow_mut().retain(|anchor| !anchor.is_deleted());
+        let mut tables: Vec<_> = self
+            .tables
+            .borrow()
+            .iter()
+            .filter_map(|anchor| Some((anchor.clone(), table_of(anchor)?)))
+            .collect();
+        tables.sort_by_key(|(anchor, _)| self.buffer.iter_at_child_anchor(anchor).offset());
+        tables
+    }
+
+    fn table_iter(&self, table: &TableView) -> Option<gtk::TextIter> {
+        let (anchor, _) = self.tables().into_iter().find(|(_, other)| other == table)?;
+        Some(self.buffer.iter_at_child_anchor(&anchor))
+    }
+
+    pub fn table_at(&self, line: i32) -> Option<TableView> {
+        let line = self.buffer.iter_at_line(line).filter(|_| line >= 0)?;
+        line_table(&line).map(|(_, table)| table)
+    }
+
+    /// Ставит курсор рядом с таблицей: в конец строки над ней или в начало строки под ней.
+    pub fn leave_table(&self, table: &TableView, down: bool) {
+        let Some(mut at) = self.table_iter(table) else { return };
+        if down {
+            at.forward_line();
+        } else if at.line() > 0 {
+            at.backward_char();
+        }
+        self.buffer.place_cursor(&at);
+    }
+
+    pub fn remove_table(&self, table: &TableView) {
+        let Some(mut from) = self.table_iter(table) else { return };
+        self.edit(|| {
+            let mut to = from;
+            to.forward_line();
+            self.buffer.delete(&mut from, &mut to);
+            self.buffer.place_cursor(&from);
+        });
+    }
+
+    /// Убирает пустую строку под курсором, если это не последняя строка буфера.
+    pub fn remove_empty_line(&self) {
+        let mut from = self.cursor();
+        if !is_empty_line(&from) || from.is_end() {
+            return;
+        }
+        self.edit(|| {
+            let mut to = from;
+            to.forward_line();
+            self.buffer.delete(&mut from, &mut to);
+        });
+    }
+
+    /// Текст на строке с таблицей переносит на соседние, а строке, где таблицы больше
+    /// нет, возвращает обычный вид.
+    fn tidy_tables(&self) {
+        let buffer = &self.buffer;
+        for (anchor, _) in self.tables() {
+            let mut after = buffer.iter_at_child_anchor(&anchor);
+            after.forward_char();
+            if !after.ends_line() {
+                buffer.insert(&mut after, "\n");
+            }
+            let mut at = buffer.iter_at_child_anchor(&anchor);
+            if !at.starts_line() {
+                let (cursor, split) = (self.cursor().offset(), at.offset());
+                buffer.insert(&mut at, "\n");
+                if cursor == split {
+                    buffer.place_cursor(&buffer.iter_at_offset(cursor));
+                }
+            }
+            let line = buffer.iter_at_child_anchor(&anchor).line();
+            self.ensure_last_line();
+            for near in [line - 1, line + 1] {
+                self.reset_table_line(near);
+            }
+            let at = buffer.iter_at_line(line).unwrap();
+            if !matches!(line_kind(&at), Kind::Table(_)) {
+                set_line_tag(buffer, &at, new_name(&Kind::Table(Table::default())).as_deref());
+            }
+        }
+        self.reset_table_line(self.cursor().line());
+    }
+
+    fn reset_table_line(&self, line: i32) {
+        if let Some(at) = self.buffer.iter_at_line(line).filter(|_| line >= 0)
+            && matches!(line_kind(&at), Kind::Table(_))
+            && line_table(&at).is_none()
+        {
+            set_line_tag(&self.buffer, &at, None);
+        }
+    }
+
+    /// Уводит курсор со строки таблицы на новую строку под ней.
+    fn step_out(&self) {
+        let Some((mut at, _)) = line_table(&self.cursor()) else { return };
+        at.forward_char();
+        self.buffer.insert(&mut at, "\n");
+        set_line_tag(&self.buffer, &at, None);
+        self.buffer.place_cursor(&at);
     }
 
     /// Меняет адреса картинок, не трогая текст и курсор.
     pub fn retarget(&self, moved: &HashMap<String, String>) {
+        for (_, table) in self.tables() {
+            table.cells().iter().for_each(|cell| cell.rich.retarget(moved));
+        }
         let mut at = self.buffer.start_iter();
         loop {
             for old in at.tags() {
@@ -505,6 +737,9 @@ impl RichBuffer {
     }
 
     fn ensure_last_line(&self) {
+        if self.is_cell() {
+            return;
+        }
         let mut end = self.buffer.end_iter();
         if !end.starts_line() {
             let keep = self.cursor().offset();
@@ -535,7 +770,10 @@ impl RichBuffer {
             }
             for line in from.line()..=to.line() {
                 let iter = buffer.iter_at_line(line).unwrap();
-                set_line_tag(buffer, &iter, name.as_deref());
+                let beside_table =
+                    matches!(line_kind(&to), Kind::Table(_)) && line_table(&iter).is_none();
+                let name = name.as_deref().filter(|_| !beside_table);
+                set_line_tag(buffer, &iter, name);
             }
             let (first, last) = (from.line(), to.line());
             if first != last {
@@ -559,6 +797,9 @@ impl RichBuffer {
 
     fn finish(&self) {
         self.quietly(|| {
+            if self.is_cell() {
+                return self.join_lines();
+            }
             self.ensure_last_line();
             if let Some(name) = self.joined.take() {
                 let mut line = self.buffer.end_iter();
@@ -566,7 +807,27 @@ impl RichBuffer {
                 set_line_tag(&self.buffer, &line, name.as_deref());
                 self.renumber(line.line(), line.line());
             }
+            self.tidy_tables();
         });
+    }
+
+    /// Ячейка — один абзац: вставленные строки в ней становятся переносами.
+    fn join_lines(&self) {
+        self.joined.take();
+        let buffer = &self.buffer;
+        let text = buffer.slice(&buffer.start_iter(), &buffer.end_iter(), true);
+        for (at, c) in text.chars().enumerate() {
+            if !matches!(c, '\n' | '\r' | '\u{2029}') {
+                continue;
+            }
+            let cursor = self.cursor().offset();
+            let mut from = buffer.iter_at_offset(at as i32);
+            let mut to = from;
+            to.forward_char();
+            buffer.delete(&mut from, &mut to);
+            buffer.insert(&mut from, &LINE_BREAK.to_string());
+            buffer.place_cursor(&buffer.iter_at_offset(cursor));
+        }
     }
 
     fn lines(&self) -> std::ops::RangeInclusive<i32> {
@@ -642,6 +903,9 @@ impl RichBuffer {
                     self.buffer.place_cursor(&at);
                 }
                 let iter = self.buffer.iter_at_line(line).unwrap();
+                if line_table(&iter).is_some() {
+                    continue;
+                }
                 // Уровень списка сохраняется.
                 let name = match (kind, line_kind(&iter)) {
                     (Kind::Item { number, checked, .. }, Kind::Item { level, .. }) => {
@@ -716,6 +980,7 @@ impl RichBuffer {
     /// убирает ссылку.
     pub fn set_link(&self, url: &str) {
         self.edit(|| {
+            self.step_out();
             let (start, end) = match self.buffer.selection_bounds() {
                 Some(bounds) => bounds,
                 None => match self.link_bounds(&self.cursor()) {
@@ -776,12 +1041,14 @@ impl RichBuffer {
         self.edit(|| {
             self.buffer.delete_selection(false, true);
             self.ensure_last_line();
+            self.step_out();
             if is_plain(&self.current_kind()) {
                 return;
             }
             let name = line_tag(&self.cursor());
             let span = Span::Image { alt: alt.into(), target: target.into() };
-            insert_span(&self.buffer, &mut self.cursor(), &span, &|_, _| Some(paintable.clone()));
+            let image = |_: &str, _: &str| Some(self.fit(paintable.clone()));
+            insert_span(&self.buffer, &mut self.cursor(), &span, &image);
             self.ensure_last_line();
             set_line_tag(&self.buffer, &self.cursor(), name.as_deref());
         });
@@ -812,6 +1079,9 @@ impl RichBuffer {
         if is_plain(&self.current_kind()) || matches!(self.current_kind(), Kind::Heading(_)) {
             return false;
         }
+        if matches!(self.current_kind(), Kind::Table(_)) {
+            return true;
+        }
         self.buffer.begin_user_action();
         self.buffer.delete_selection(true, true);
         self.buffer.insert_at_cursor("\u{2028}");
@@ -826,6 +1096,17 @@ impl RichBuffer {
             self.ensure_last_line();
             let buffer = &self.buffer;
             let cursor = self.cursor();
+            if let Some((mut at, _)) = line_table(&cursor) {
+                // Новая строка появляется с той стороны таблицы, где стоит курсор.
+                if cursor > at {
+                    return self.step_out();
+                }
+                let line = at.line();
+                buffer.insert(&mut at, "\n");
+                let above = buffer.iter_at_line(line).unwrap();
+                set_line_tag(buffer, &above, None);
+                return buffer.place_cursor(&buffer.iter_at_line(line).unwrap());
+            }
             let name = line_tag(&cursor);
             let kind = self.current_kind();
             let line = cursor.line();
@@ -887,6 +1168,9 @@ impl RichBuffer {
         if is_plain(&kind) && !is_empty_line(&cursor) {
             return false;
         }
+        if line_table(&cursor).is_some() {
+            return true;
+        }
         self.edit(|| {
             set_line_tag(&self.buffer, &cursor, None);
             self.renumber(cursor.line(), cursor.line());
@@ -936,8 +1220,15 @@ impl RichBuffer {
         for line in start.line()..=end.line() {
             let first = self.buffer.iter_at_line(line)?.max(start);
             let last = line_end(&first).min(end);
+            if let Some((_, table)) =
+                line_table(&first).filter(|(at, _)| first <= *at && *at < last)
+            {
+                blocks.push(table_block(&table));
+                continue;
+            }
+            let kind = line_kind(&first);
             blocks.push(Block {
-                kind: line_kind(&first),
+                kind: if matches!(kind, Kind::Table(_)) { Kind::Paragraph } else { kind },
                 spans: read_spans(&first, &last),
                 source: None,
             });
@@ -945,13 +1236,76 @@ impl RichBuffer {
         Some(blocks)
     }
 
+    fn insert_flat(&self, blocks: &[Block], images: Images) {
+        let images = |alt: &str, target: &str| images(alt, target).map(|image| self.fit(image));
+        self.edit(|| {
+            self.buffer.delete_selection(false, true);
+            for span in flatten(blocks) {
+                insert_span(&self.buffer, &mut self.cursor(), &span, &images);
+            }
+        });
+    }
+
+    /// Ставит таблицу на место курсора: пустую строку занимает, остальные разделяет.
+    fn put_table(&self, table: &Table, images: Images) {
+        let buffer = &self.buffer;
+        let here = line_tag(&self.cursor());
+        if !self.cursor().starts_line() {
+            buffer.insert(&mut self.cursor(), "\n");
+            let mut above = self.cursor();
+            above.backward_char();
+            set_line_tag(buffer, &above, here.as_deref());
+        }
+        if !is_empty_line(&self.cursor()) {
+            let cursor = self.cursor().offset();
+            buffer.insert(&mut self.cursor(), "\n");
+            set_line_tag(buffer, &self.cursor(), here.as_deref());
+            buffer.place_cursor(&buffer.iter_at_offset(cursor));
+        }
+        set_line_tag(buffer, &self.cursor(), None);
+        let anchor = insert_table(buffer, &mut self.cursor(), table, images);
+        self.ensure_last_line();
+        let name = new_name(&Kind::Table(Table::default()));
+        set_line_tag(buffer, &self.cursor(), name.as_deref());
+        self.tables.borrow_mut().push(anchor);
+    }
+
+    /// Вставляет пустую таблицу под абзацем с курсором, а пустую строку заменяет ею.
+    pub fn insert_table(&self, table: Table) -> Option<TableView> {
+        let block = Block { kind: Kind::Table(table), spans: Vec::new(), source: None };
+        let mut at = self.cursor();
+        if !is_empty_line(&at) || is_plain(&line_kind(&at)) {
+            // Блок кода занимает несколько строк, и разрывать его нельзя.
+            let name = line_tag(&at).filter(|name| parse_kind(name).is_some_and(|k| is_plain(&k)));
+            let mut next = at;
+            while name.is_some() && next.forward_line() && line_tag(&next) == name {
+                at = next;
+            }
+            self.quietly(|| self.buffer.place_cursor(&line_end(&at)));
+        }
+        self.insert_blocks(&[block], &|_, _| None);
+        self.table_at(self.cursor().line())
+    }
+
     /// Вставляет скопированное в редакторе, сохраняя оформление.
     pub fn insert_blocks(&self, blocks: &[Block], images: Images) {
+        if self.is_cell() {
+            return self.insert_flat(blocks, images);
+        }
         self.edit(|| {
             self.buffer.delete_selection(false, true);
             self.ensure_last_line();
+            self.tidy_tables();
+            self.step_out();
             let first = self.cursor().line();
             for (i, block) in blocks.iter().enumerate() {
+                if let Kind::Table(table) = &block.kind {
+                    self.put_table(table, images);
+                    if i + 1 < blocks.len() {
+                        self.step_out();
+                    }
+                    continue;
+                }
                 let cursor = self.cursor();
                 let here = line_tag(&cursor);
                 let replace = cursor.starts_line() && (i > 0 || is_empty_line(&cursor));
@@ -976,6 +1330,32 @@ impl RichBuffer {
             self.renumber(first, self.cursor().line());
         });
     }
+}
+
+/// Содержимое блоков одним абзацем.
+fn flatten(blocks: &[Block]) -> Vec<Span> {
+    let plain = |text: String| Span::Text { text, style: Style::default() };
+    let mut spans = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 {
+            spans.push(plain(LINE_BREAK.to_string()));
+        }
+        match &block.kind {
+            Kind::Table(table) => {
+                for (i, cell) in table.rows.iter().flatten().enumerate() {
+                    if i > 0 {
+                        spans.push(plain(" ".into()));
+                    }
+                    spans.extend(cell.iter().cloned());
+                }
+            }
+            kind if is_plain(kind) => {
+                spans.push(plain(block.plain().replace('\n', &LINE_BREAK.to_string())))
+            }
+            _ => spans.extend(block.spans.iter().cloned()),
+        }
+    }
+    spans
 }
 
 /// Стиль вставки между `from` и `to`: как у символа слева, но ссылка продолжается
@@ -1003,10 +1383,20 @@ pub fn moved_targets(old: &[Block], new: &[Block]) -> Option<HashMap<String, Str
         return None;
     }
     for (old, new) in old.iter().zip(new) {
-        if old.kind != new.kind || old.spans.len() != new.spans.len() {
+        let same_kind = match (&old.kind, &new.kind) {
+            (Kind::Table(old), Kind::Table(new)) => {
+                let shape = |table: &Table| -> Vec<Vec<usize>> {
+                    table.rows.iter().map(|row| row.iter().map(Vec::len).collect()).collect()
+                };
+                old.align == new.align && shape(old) == shape(new)
+            }
+            (old, new) => old == new,
+        };
+        let (old, new) = (old.all_spans(), new.all_spans());
+        if !same_kind || old.len() != new.len() {
             return None;
         }
-        for pair in old.spans.iter().zip(&new.spans) {
+        for pair in old.into_iter().zip(new) {
             match pair {
                 (Span::Image { alt, target }, Span::Image { alt: new_alt, target: new_target })
                     if alt == new_alt =>
@@ -1026,10 +1416,10 @@ pub fn moved_targets(old: &[Block], new: &[Block]) -> Option<HashMap<String, Str
 /// Адреса картинок в документе.
 pub fn targets(buffer: &gtk::TextBuffer) -> Vec<String> {
     read(buffer)
-        .into_iter()
-        .flat_map(|block| block.spans)
+        .iter()
+        .flat_map(Block::all_spans)
         .filter_map(|span| match span {
-            Span::Image { target, .. } => Some(target),
+            Span::Image { target, .. } => Some(target.clone()),
             Span::Text { .. } => None,
         })
         .collect()

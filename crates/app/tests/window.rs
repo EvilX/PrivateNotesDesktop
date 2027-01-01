@@ -106,6 +106,31 @@ fn typing_does_not_jump_to_a_neighbour() {
     f.application.windows()[0].close();
 }
 
+/// Пункт меню значка: в открытом окне заметка создаётся сразу, а без окна — когда
+/// оно откроется.
+#[gtk::test]
+fn dock_menu_creates_a_note() {
+    let f = start("DockMenu", |store| {
+        store.create_project("Дом").unwrap();
+    });
+    app::add_actions(&f.application);
+    let count = |store: &Store| {
+        let project = store.projects().unwrap()[0].id;
+        store.notes(project, NoteFilter::All).unwrap().len()
+    };
+    f.application.activate_action("new-note", None);
+    assert_eq!(count(&f.store), 1);
+    assert!(f.window.editor().note().is_some());
+
+    f.application.windows()[0].close();
+    wait(Duration::from_millis(100), || false);
+    f.application.activate_action("new-note", None);
+    assert_eq!(count(&f.store), 1);
+    app::start(&f.application, f.store.clone());
+    assert_eq!(count(&f.store), 2);
+    f.application.windows()[0].close();
+}
+
 fn labels(widget: &gtk::Widget, out: &mut Vec<String>) {
     if let Some(label) = widget.downcast_ref::<gtk::Label>() {
         out.push(label.label().into());
@@ -1207,4 +1232,29 @@ fn images_are_downloaded_on_demand() {
     assert!(wait(Duration::from_secs(5), || downloads() == 2));
     assert!(wait(Duration::from_secs(5), || f.store.images_size().unwrap() == size));
     window.close();
+}
+
+/// Окно открывается там, где его закрыли, и запоминает новое место.
+#[gtk::test]
+fn window_remembers_its_place() {
+    use private_notes::placement;
+    let f = start("Place", |store| {
+        store.create_project("Дом").unwrap();
+        for (key, value) in [("width", "900"), ("height", "600"), ("position", "70 60")] {
+            store.set_meta(key, Some(value)).unwrap();
+        }
+    });
+    let window = f.application.windows()[0].clone();
+    let stands = |place| {
+        wait(Duration::from_secs(3), || {
+            window.opacity() == 1.0 && placement::position(&window) == Some(place)
+        })
+    };
+    assert!(stands((70, 60)), "{:?}", placement::position(&window));
+    assert_eq!(window.default_size(), (900, 600));
+
+    placement::move_to(&window, (120, 90));
+    assert!(stands((120, 90)), "{:?}", placement::position(&window));
+    window.close();
+    assert_eq!(f.store.meta("position").unwrap().as_deref(), Some("120 90"));
 }

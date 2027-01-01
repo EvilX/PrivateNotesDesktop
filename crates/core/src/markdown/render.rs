@@ -1,5 +1,5 @@
 use super::inline::{STRATEGIES, Strategy, lines};
-use super::{Block, Kind, normalize, parse};
+use super::{Align, Block, Kind, Span, Table, inline, normalize, parse};
 
 /// Какие исходники использовать.
 #[derive(Clone, Copy, PartialEq)]
@@ -50,8 +50,109 @@ fn write_rich(block: &Block, strategy: Strategy, indent: usize) -> String {
     out
 }
 
+/// Как записать черту: сама по себе она закрыла бы ячейку.
+#[derive(Clone, Copy, PartialEq)]
+enum Pipe {
+    /// `\|`, в том числе вместо уже экранированной.
+    Escaped,
+    /// Обратная черта перед ней — часть текста, так бывает в коде.
+    AfterSlash,
+    Entity,
+}
+
+fn escape_pipes(text: &str, pipe: Pipe) -> String {
+    let written = if pipe == Pipe::Entity { "&#124;" } else { "\\|" };
+    if pipe == Pipe::AfterSlash {
+        return text.replace('|', written);
+    }
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '|' => out.push_str(written),
+            '\\' => match chars.next() {
+                Some('|') => out.push_str(written),
+                next => {
+                    out.push(c);
+                    out.extend(next);
+                }
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn write_cell(spans: &[Span]) -> String {
+    let expected = inline::normalize_cell(spans);
+    let spans = expected.as_slice();
+    let write = |strategy, pipe| {
+        let lines = lines(spans, false, strategy);
+        let last = lines.len() - 1;
+        let line = |(i, line): (usize, &String)| {
+            // Обратная черта в конце означает перенос, в ячейке его пишут иначе.
+            let line = if i < last { &line[..line.len() - 1] } else { line };
+            escape_pipes(line, pipe)
+        };
+        lines.iter().enumerate().map(line).collect::<Vec<_>>().join("<br>")
+    };
+    let same = |text: &String| match parse(&format!("| {text} |\n| - |\n")).as_slice() {
+        [Block { kind: Kind::Table(table), .. }] => table.rows == [[expected.as_slice()]],
+        _ => false,
+    };
+    [Pipe::Escaped, Pipe::AfterSlash, Pipe::Entity]
+        .into_iter()
+        .flat_map(|pipe| STRATEGIES.into_iter().map(move |strategy| (strategy, pipe)))
+        .map(|(strategy, pipe)| write(strategy, pipe))
+        .find(same)
+        .unwrap_or_else(|| write(STRATEGIES[3], Pipe::Entity))
+}
+
+fn write_table(table: &Table) -> String {
+    let rows: Vec<Vec<String>> =
+        table.rows.iter().map(|row| row.iter().map(|cell| write_cell(cell)).collect()).collect();
+    let length = |text: &str| text.chars().count();
+    let widths: Vec<usize> = (0..table.align.len())
+        .map(|i| {
+            let least = match table.align[i] {
+                Align::None => 1,
+                Align::Left | Align::Right => 2,
+                Align::Center => 3,
+            };
+            rows.iter().map(|row| length(&row[i])).max().unwrap_or(0).max(least)
+        })
+        .collect();
+    let mut out = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        for ((text, width), align) in row.iter().zip(&widths).zip(&table.align) {
+            let free = width - length(text);
+            let left = match align {
+                Align::None | Align::Left => 0,
+                Align::Center => free.div_ceil(2),
+                Align::Right => free,
+            };
+            out += &format!("| {}{text}{} ", " ".repeat(left), " ".repeat(free - left));
+        }
+        out += "|\n";
+        if index == 0 {
+            for (width, align) in widths.iter().zip(&table.align) {
+                let line = |colons| "-".repeat(width - colons);
+                out += &match align {
+                    Align::None => format!("| {} ", line(0)),
+                    Align::Left => format!("| :{} ", line(1)),
+                    Align::Center => format!("| :{}: ", line(2)),
+                    Align::Right => format!("| {}: ", line(1)),
+                };
+            }
+            out += "|\n";
+        }
+    }
+    out
+}
+
 fn write(block: &Block, indent: usize) -> String {
     match &block.kind {
+        Kind::Table(table) => write_table(table),
         Kind::Raw => format!("{}\n", block.plain()),
         Kind::Code { lang } => {
             let text = block.plain();

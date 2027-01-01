@@ -4,5 +4,13 @@
   <gresource prefix="/io/github/evilx/PrivateNotes/icons">
     <file alias="scalable/apps/io.github.evilx.PrivateNotes.svg">io.github.evilx.PrivateNotes.svg</file>
     <file alias="symbolic/apps/io.github.evilx.PrivateNotes-symbolic.svg">io.github.evilx.PrivateNotes-symbolic.svg</file>
+    <file alias="scalable/actions/notes-table-symbolic.svg">icons/notes-table-symbolic.svg</file>
+    <file alias="scalable/actions/notes-row-above-symbolic.svg">icons/notes-row-above-symbolic.svg</file>
+    <file alias="scalable/actions/notes-row-below-symbolic.svg">icons/notes-row-below-symbolic.svg</file>
+    <file alias="scalable/actions/notes-row-delete-symbolic.svg">icons/notes-row-delete-symbolic.svg</file>
+    <file alias="scalable/actions/notes-column-left-symbolic.svg">icons/notes-column-left-symbolic.svg</file>
+    <file alias="scalable/actions/notes-column-right-symbolic.svg">icons/notes-column-right-symbolic.svg</file>
+    <file alias="scalable/actions/notes-column-delete-symbolic.svg">icons/notes-column-delete-symbolic.svg</file>
+    <file alias="scalable/actions/notes-table-delete-symbolic.svg">icons/notes-table-delete-symbolic.svg</file>
   </gresource>
 </gresources>

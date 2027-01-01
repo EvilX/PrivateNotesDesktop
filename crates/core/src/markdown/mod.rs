@@ -43,8 +43,32 @@ pub enum Kind {
         number: Option<u64>,
         checked: Option<bool>,
     },
+    /// Таблица. Текст лежит в ячейках, у самого блока его нет.
+    Table(Table),
     /// Исходный markdown, который редактор показывает как есть.
     Raw,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+/// Первая строка — шапка. Все строки одной длины, по числу столбцов.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Table {
+    pub align: Vec<Align>,
+    pub rows: Vec<Vec<Vec<Span>>>,
+}
+
+impl Table {
+    pub fn empty(rows: usize, columns: usize) -> Self {
+        Table { align: vec![Align::None; columns], rows: vec![vec![Vec::new(); columns]; rows] }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +93,21 @@ impl PartialEq for Block {
 }
 
 impl Block {
+    /// Все отрезки текста, у таблицы — из ячеек.
+    pub fn all_spans(&self) -> Vec<&Span> {
+        match &self.kind {
+            Kind::Table(table) => table.rows.iter().flatten().flatten().collect(),
+            _ => self.spans.iter().collect(),
+        }
+    }
+
+    pub fn all_spans_mut(&mut self) -> Vec<&mut Span> {
+        match &mut self.kind {
+            Kind::Table(table) => table.rows.iter_mut().flatten().flatten().collect(),
+            _ => self.spans.iter_mut().collect(),
+        }
+    }
+
     /// Текст блока `Code` или `Raw`.
     pub fn plain(&self) -> String {
         self.spans
@@ -98,6 +137,19 @@ pub fn normalize(blocks: Vec<Block>) -> Vec<Block> {
             Kind::Raw => {
                 if block.plain().trim().is_empty() {
                     continue;
+                }
+            }
+            Kind::Table(table) => {
+                let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
+                if columns == 0 {
+                    continue;
+                }
+                table.align.resize(columns, Align::None);
+                for row in &mut table.rows {
+                    row.resize(columns, Vec::new());
+                    for cell in row {
+                        *cell = inline::normalize_cell(cell);
+                    }
                 }
             }
             kind => block.spans = inline::normalize(&block.spans, matches!(kind, Kind::Heading(_))),

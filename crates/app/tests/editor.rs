@@ -3,7 +3,8 @@
 use gtk::prelude::*;
 use private_notes::editor::Editor;
 use private_notes::editor::buffer::{RichBuffer, load, new_buffer, read};
-use private_notes_core::markdown::{Block, Kind, Span, Style, parse};
+use private_notes::editor::table::TableCommand;
+use private_notes_core::markdown::{Align, Block, Kind, Span, Style, parse};
 use private_notes_core::store::{Id, NoteFilter, Store};
 use std::rc::Rc;
 
@@ -26,7 +27,15 @@ fn item(text: &str) -> Block {
 #[gtk::test]
 fn buffer_roundtrip() {
     let buffer = new_buffer();
-    for source in [SAMPLE, "", "a", "```\na\n```\n\n```\nb\n```\n", "-\n- a\n-\n", "#\n"] {
+    for source in [
+        SAMPLE,
+        "",
+        "a",
+        "```\na\n```\n\n```\nb\n```\n",
+        "-\n- a\n-\n",
+        "#\n",
+        "|a|b|\n|:-|-|\n|**x**<br>y|![p](attachment:1)|\n\n|c|\n|-|\n",
+    ] {
         let blocks = bare(parse(source));
         load(&buffer, &blocks, &|_, _| None);
         assert_eq!(read(&buffer), blocks, "{source:?}");
@@ -689,4 +698,190 @@ fn find_view(widget: &gtk::Widget) -> Option<gtk::TextView> {
         child = current.next_sibling();
     }
     None
+}
+
+const TABLE: &str = "до\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\nпосле\n";
+
+impl Fixture {
+    /// Ставит курсор в конец ячейки первой таблицы.
+    fn cell(&self, row: usize, column: usize) {
+        assert!(self.editor.focus_cell_at(0, row, column));
+    }
+
+    fn type_in_cell(&self, text: &str) {
+        let buffer = self.editor.active().buffer().clone();
+        buffer.begin_user_action();
+        buffer.insert_at_cursor(text);
+        buffer.end_user_action();
+    }
+
+    fn press(&self, key: gtk::gdk::Key) -> bool {
+        self.editor.key(key, gtk::gdk::ModifierType::empty())
+    }
+
+    fn at(&self) -> Option<(usize, usize)> {
+        self.editor.table_state().map(|s| (s.row, s.column))
+    }
+}
+
+#[gtk::test]
+fn cells_are_edited_and_undone() {
+    let f = Fixture::new(TABLE);
+    f.editor.flush();
+    assert_eq!(f.text(), TABLE);
+    f.cell(1, 0);
+    f.type_in_cell("x|y");
+    let text = "до\n\n| a     | b |\n| ----- | - |\n| 1x\\|y | 2 |\n\nпосле\n";
+    assert_eq!(f.saved(), text);
+    f.editor.undo();
+    assert_eq!(f.saved(), TABLE);
+    assert_eq!(f.at(), Some((1, 0)));
+    f.editor.redo();
+    assert_eq!(f.saved(), text);
+
+    f.cell(1, 1);
+    f.editor.active().toggle_style(|s| &mut s.bold);
+    f.type_in_cell("3");
+    f.editor.active().insert_break();
+    f.type_in_cell("a\nb");
+    assert!(f.saved().contains("| 2**3<br>a<br>b** |"), "{}", f.text());
+}
+
+#[gtk::test]
+fn table_tools_change_rows_and_columns() {
+    let f = Fixture::new("| a | b |\n| - | - |\n| 1 | 2 |\n");
+    use TableCommand::*;
+    for (from, command, to, text) in [
+        ((1, 0), RowAbove, Some((1, 0)), "| a | b |\n| - | - |\n|   |   |\n| 1 | 2 |\n"),
+        ((1, 0), RowDelete, Some((1, 0)), "| a | b |\n| - | - |\n| 1 | 2 |\n"),
+        ((1, 1), RowUp, Some((0, 1)), "| 1 | 2 |\n| - | - |\n| a | b |\n"),
+        ((0, 1), RowDown, Some((1, 1)), "| a | b |\n| - | - |\n| 1 | 2 |\n"),
+        ((0, 0), ColumnRight, Some((0, 1)), "| a |   | b |\n| - | - | - |\n| 1 |   | 2 |\n"),
+        ((0, 1), ColumnDelete, Some((0, 1)), "| a | b |\n| - | - |\n| 1 | 2 |\n"),
+        ((1, 1), Align(self::Align::Right), Some((1, 1)), "| a |  b |\n| - | -: |\n| 1 |  2 |\n"),
+        ((1, 1), ColumnBack, Some((1, 0)), "|  b | a |\n| -: | - |\n|  2 | 1 |\n"),
+        ((1, 0), Align(self::Align::Right), Some((1, 0)), "| b | a |\n| - | - |\n| 2 | 1 |\n"),
+        ((1, 0), RowDelete, Some((0, 0)), "| b | a |\n| - | - |\n"),
+        ((0, 0), RowDelete, None, ""),
+    ] {
+        f.cell(from.0, from.1);
+        f.editor.run_table(command);
+        assert_eq!(f.saved(), text, "{command:?}");
+        assert_eq!(f.at(), to, "{command:?}");
+    }
+    f.editor.undo();
+    assert_eq!(f.saved(), "| b | a |\n| - | - |\n");
+}
+
+#[gtk::test]
+fn table_is_inserted_after_the_paragraph() {
+    let f = Fixture::new("раз\n\nдва\n");
+    f.after("ра");
+    f.editor.insert_table(2, 2);
+    assert_eq!(f.at(), Some((0, 0)));
+    f.type_in_cell("x");
+    let text = "раз\n\n| x |   |\n| - | - |\n|   |   |\n\nдва\n";
+    assert_eq!(f.saved(), text);
+    // В таблице новая не вставляется.
+    f.editor.insert_table(2, 2);
+    assert_eq!(f.saved(), text);
+    f.editor.undo();
+    f.editor.undo();
+    assert_eq!(f.saved(), "раз\n\nдва\n");
+
+    let f = Fixture::new("");
+    f.editor.insert_table(1, 1);
+    assert_eq!(f.saved(), "|   |\n| - |\n");
+}
+
+#[gtk::test]
+fn keys_move_between_cells_and_text() {
+    use gtk::gdk::Key;
+    let f = Fixture::new(TABLE);
+    f.after("до");
+    assert!(f.press(Key::Down));
+    assert_eq!(f.at(), Some((0, 0)));
+    for (key, at) in [
+        (Key::Tab, (0, 1)),
+        (Key::Tab, (1, 0)),
+        (Key::ISO_Left_Tab, (0, 1)),
+        (Key::Return, (1, 1)),
+        (Key::Tab, (2, 0)),
+        (Key::Up, (1, 0)),
+        (Key::Right, (1, 1)),
+    ] {
+        assert!(f.press(key), "{key:?}");
+        assert_eq!(f.at(), Some(at), "{key:?}");
+    }
+    assert!(f.press(Key::Return));
+    assert!(f.press(Key::Return));
+    assert_eq!(f.at(), Some((3, 1)));
+    assert!(f.press(Key::Down));
+    assert_eq!(f.at(), None);
+    f.typed("x");
+    assert!(f.saved().ends_with("|   |   |\n|   |   |\n\nxпосле\n"), "{}", f.text());
+    f.cell(0, 0);
+    f.press(Key::Up);
+    f.typed("y");
+    assert!(f.saved().starts_with("доy\n\n|"), "{}", f.text());
+}
+
+/// Текст рядом с таблицей уходит в свой абзац, а сама она удаляется целиком.
+#[gtk::test]
+fn text_around_a_table() {
+    use gtk::gdk::Key;
+    let f = Fixture::new(TABLE);
+    let buffer = f.buffer();
+    let table = || buffer.iter_at_line(1).unwrap();
+    buffer.place_cursor(&table());
+    f.typed("x\ny");
+    let middle = "| a | b |\n| - | - |\n| 1 | 2 |";
+    assert_eq!(f.saved(), format!("до\n\nx\n\ny\n\n{middle}\n\nпосле\n"));
+    f.editor.undo();
+    let mut end = table();
+    end.forward_char();
+    buffer.place_cursor(&end);
+    f.typed("z");
+    assert_eq!(f.saved(), format!("до\n\n{middle}\n\nz\n\nпосле\n"));
+    f.editor.undo();
+
+    // Backspace под таблицей ведёт в неё, а не портит её.
+    buffer.place_cursor(&buffer.iter_at_line(2).unwrap());
+    assert!(f.press(Key::BackSpace));
+    assert_eq!(f.at(), Some((1, 1)));
+    assert_eq!(f.saved(), TABLE);
+
+    let (mut from, mut to) = (buffer.iter_at_offset(1), buffer.iter_at_line(2).unwrap());
+    to.forward_char();
+    buffer.begin_user_action();
+    buffer.delete(&mut from, &mut to);
+    buffer.end_user_action();
+    assert_eq!(f.saved(), "досле\n");
+}
+
+#[gtk::test]
+fn table_is_copied_with_its_text() {
+    let f = Fixture::new(TABLE);
+    let buffer = f.buffer();
+    buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+    let blocks = f.rich().read_selection().unwrap();
+    buffer.place_cursor(&buffer.iter_at_offset(1));
+    f.editor.paste_blocks(&blocks[1..2]);
+    let table = "| a | b |\n| - | - |\n| 1 | 2 |";
+    assert_eq!(f.saved(), format!("д\n\n{table}\n\nо\n\n{table}\n\nпосле\n"));
+    // В ячейку попадает только текст.
+    f.cell(0, 0);
+    f.editor.paste_blocks(&blocks[..2]);
+    assert!(f.saved().contains("| aдо<br>a b 1 2 |"), "{}", f.text());
+}
+
+/// Огромная таблица показана исходником: поле на каждую ячейку заняло бы много памяти.
+#[gtk::test]
+fn huge_table_stays_source() {
+    let text = format!("|a|b|\n|-|-|\n{}\nконец\n", "|1|2|\n".repeat(2000));
+    let f = Fixture::new(&text);
+    assert_eq!(f.rich().current_kind(), Kind::Raw);
+    f.after("конец");
+    f.typed("!");
+    assert_eq!(f.saved(), text.replace("конец", "конец!"));
 }

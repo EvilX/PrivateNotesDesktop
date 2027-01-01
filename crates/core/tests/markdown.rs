@@ -24,6 +24,34 @@ fn item(level: u8, number: Option<u64>, checked: Option<bool>, t: &str) -> Block
     block(Kind::Item { level, number, checked }, vec![text(t)])
 }
 
+fn table(align: &[Align], rows: &[&[&str]]) -> Block {
+    let cell = |t: &&str| if t.is_empty() { vec![] } else { vec![text(t)] };
+    let rows = rows.iter().map(|row| row.iter().map(cell).collect()).collect();
+    block(Kind::Table(Table { align: align.to_vec(), rows }), vec![])
+}
+
+#[test]
+fn table_is_read_and_written() {
+    let source = "| a | b | c |\n|:--|:-:|--:|\n| 1<br>2 | x\\|y |\n";
+    let blocks = parse(source);
+    let align = [Align::Left, Align::Center, Align::Right];
+    assert_eq!(blocks, [table(&align, &[&["a", "b", "c"], &["1\u{2028}2", "x|y", ""]])]);
+    let bare = vec![Block { source: None, ..blocks[0].clone() }];
+    let out = render(&bare);
+    assert_eq!(out, "| a      |   b  |  c |\n| :----- | :--: | -: |\n| 1<br>2 | x\\|y |    |\n");
+    assert_eq!(parse(&out), bare);
+}
+
+/// Лишние ячейки другие программы не показывают. Такая таблица остаётся исходником,
+/// иначе правка молча стёрла бы их.
+#[test]
+fn table_with_extra_cells_stays_raw() {
+    for source in ["|a|\n|-|\n|1|2|", "|a|\n|-|\n|<b>x</b>|", "> |a|\n> |-|"] {
+        assert_eq!(parse(source), [block(Kind::Raw, vec![text(source)])], "{source:?}");
+    }
+    assert!(matches!(parse("|a|\n|-|\n|`1\\|2`|")[0].kind, Kind::Table(_)));
+}
+
 #[test]
 fn untouched_is_identical() {
     for source in [
@@ -67,7 +95,7 @@ fn kinds() {
             item(0, None, Some(true), "d"),
             item(0, None, Some(false), "e"),
             block(Kind::Code { lang: "rust".into() }, vec![text("x\n\ny")]),
-            block(Kind::Raw, vec![text("|x|\n|-|")]),
+            table(&[Align::None], &[&["x"]]),
         ]
     );
 }
@@ -326,7 +354,15 @@ fn model() -> impl Strategy<Value = Vec<Block>> {
     let rich = (kind, prop::collection::vec(span(), 0..5)).prop_map(|(k, s)| block(k, s));
     let code = ("[a-z]{0,3}", "[a`~ \n]{0,8}")
         .prop_map(|(lang, t)| block(Kind::Code { lang }, vec![text(&t)]));
-    prop::collection::vec(prop_oneof![6 => rich, 1 => code], 0..6)
+    let cell = || prop::collection::vec(span(), 0..3);
+    let align =
+        prop_oneof![Just(Align::None), Just(Align::Left), Just(Align::Center), Just(Align::Right)];
+    let table = (1..4usize).prop_flat_map(move |columns| {
+        let rows = prop::collection::vec(prop::collection::vec(cell(), columns), 1..4);
+        (prop::collection::vec(align.clone(), columns), rows)
+    });
+    let table = table.prop_map(|(align, rows)| block(Kind::Table(Table { align, rows }), vec![]));
+    prop::collection::vec(prop_oneof![6 => rich, 1 => code, 1 => table], 0..6)
 }
 
 /// Номер пункта может сдвинуться из-за соседей.
@@ -370,7 +406,11 @@ proptest! {
         }
         let mut edited: Vec<_> = original.iter().map(|b| Block { source: None, ..b.clone() }).collect();
         let at = at.index(edited.len());
-        edited[at].spans = vec![text("новое")];
+        match &mut edited[at].kind {
+            // Текст таблицы лежит в ячейках.
+            Kind::Table(table) => *table.rows.last_mut().unwrap().last_mut().unwrap() = vec![text("новое")],
+            _ => edited[at].spans = vec![text("новое")],
+        }
         let out = render(&reconcile(&original, edited.clone()));
         prop_assert_eq!(unnumbered(parse(&out)), unnumbered(edited), "{:?}", out);
     }
