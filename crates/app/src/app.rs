@@ -2,7 +2,7 @@
 
 use crate::login::Account;
 use crate::window::Window;
-use crate::{APP_ID, login, tr};
+use crate::{APP_ID, i18n, login, tr};
 use adw::prelude::*;
 use gtk::glib;
 use private_notes_core::store::{self, Store};
@@ -14,6 +14,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn run() -> glib::ExitCode {
+    i18n::load();
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_startup(|_| {
         let css = gtk::CssProvider::new();
@@ -64,7 +65,11 @@ pub fn start(app: &adw::Application, store: Rc<Store>) {
 
 fn show_login(app: &adw::Application, store: Rc<Store>) {
     let app_ = app.clone();
-    login::show(app, None, move |server, session| {
+    let reopen = {
+        let (app, store) = (app.clone(), store.clone());
+        move || show_login(&app, store.clone())
+    };
+    login::show(app, None, Some(Rc::new(reopen)), move |server, session| {
         for (key, value) in [
             ("server", server.as_str()),
             ("email", session.email.as_str()),

@@ -36,6 +36,7 @@ fn start(name: &str, fill: impl Fn(&Store)) -> Fixture {
     let home = HOME.get_or_init(|| tempfile::tempdir().unwrap()).path();
     unsafe {
         std::env::set_var("XDG_DATA_HOME", home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
         std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
     }
     assert!(app::data_dir().starts_with(home));
@@ -97,5 +98,66 @@ fn typing_does_not_jump_to_a_neighbour() {
     f.store.delete_note(editor.note().unwrap()).unwrap();
     f.window.reload();
     assert_eq!(editor.note(), None);
+    f.application.windows()[0].close();
+}
+
+fn labels(widget: &gtk::Widget, out: &mut Vec<String>) {
+    if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        out.push(label.label().into());
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        labels(&widget, out);
+        child = widget.next_sibling();
+    }
+}
+
+fn find<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
+    if let Some(found) = widget.downcast_ref::<T>() {
+        return Some(found.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = find(&widget) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+/// Английский по умолчанию; выбор в настройках меняет окно сразу и переживает
+/// перезапуск и выход из аккаунта.
+#[gtk::test]
+fn language_is_chosen_in_settings() {
+    use private_notes::i18n;
+    let f = start("Language", |store| {
+        let project = store.create_project("Дом").unwrap();
+        let note = store.create_note(project, None).unwrap();
+        store.save_note(note, "a", "x\n").unwrap();
+    });
+    let shown = |text: &str| {
+        let mut all = Vec::new();
+        f.application.windows().iter().for_each(|w| labels(w.upcast_ref(), &mut all));
+        all.iter().any(|label| label == text)
+    };
+    assert!(shown("Categories") && !shown("Категории"));
+    f.window.editor().focus_text();
+    f.window.editor().rich().buffer().insert_at_cursor("y");
+
+    let dialog = f.window.settings();
+    wait(Duration::from_millis(200), || false);
+    find::<adw::ComboRow>(dialog.upcast_ref()).unwrap().set_selected(1);
+    let russian = || shown("Категории") && !shown("Categories");
+    assert!(wait(Duration::from_secs(9), russian), "окно не сменило язык");
+    assert_eq!(f.application.windows().len(), 1);
+    let project = f.store.projects().unwrap()[0].id;
+    let note = f.store.notes(project, private_notes_core::store::NoteFilter::All).unwrap()[0].id;
+    assert_eq!(f.store.note(note).unwrap().unwrap().text, "yx\n");
+
+    f.store.wipe().unwrap();
+    i18n::load();
+    assert_eq!(i18n::lang(), "ru");
+    i18n::set(0).unwrap();
     f.application.windows()[0].close();
 }

@@ -20,7 +20,7 @@ sudo dnf install cargo gcc gtk4-devel libadwaita-devel
 
 Запуск без установки: `cargo run --release -p private-notes`.
 
-Язык интерфейса берётся из системы: русский или английский. Включить русский для одного запуска: `LANGUAGE=ru private-notes`.
+Интерфейс на английском. Русский включается в меню ≡ → Settings → Language, в окне входа — кнопкой с шестерёнкой.
 
 ## Где лежат данные
 

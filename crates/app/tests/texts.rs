@@ -1,18 +1,5 @@
-use private_notes::i18n::pick;
 use private_notes::login::login_message;
 use private_notes_core::http::LoginError;
-
-#[test]
-fn language_follows_the_system() {
-    assert_eq!(pick(["ru_RU.UTF-8"]), "ru");
-    assert_eq!(pick(["ru"]), "ru");
-    assert_eq!(pick(["de_DE.UTF-8"]), "en");
-    assert_eq!(pick(["C"]), "en");
-    assert_eq!(pick([""; 0]), "en");
-    // Первая непустая переменная важнее остальных, LANGUAGE — список.
-    assert_eq!(pick(["", "ru:en", "en_US.UTF-8"]), "ru");
-    assert_eq!(pick(["en_US.UTF-8", "ru_RU.UTF-8"]), "en");
-}
 
 #[test]
 fn login_errors_have_different_messages() {

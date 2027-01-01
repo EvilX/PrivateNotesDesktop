@@ -7,9 +7,9 @@ use crate::i18n::lang;
 use crate::login::{self, Account};
 use crate::notes::{NoteAction, Notes, restore_selection};
 use crate::secrets::Keyring;
-use crate::{APP_ID, app, conflict_suffix, tr};
+use crate::{APP_ID, app, conflict_suffix, settings, tr};
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 use private_notes_core::http::{HttpRemote, TokenStore, Tokens};
 use private_notes_core::store::{self, Id, NoteFilter, Pending, Project, Store};
 use private_notes_core::worker::{Event, Worker};
@@ -67,6 +67,23 @@ pub fn status_text(online: Option<bool>, pending: Pending) -> String {
         .to_owned(),
     );
     parts.join("   ")
+}
+
+/// Цветная метка проекта, как в веб-клиенте.
+fn color_dot(color: gdk::RGBA) -> gtk::DrawingArea {
+    let dot = gtk::DrawingArea::builder()
+        .content_width(10)
+        .content_height(10)
+        .valign(gtk::Align::Center)
+        .css_name("project-color")
+        .build();
+    dot.set_draw_func(move |_, cairo, width, height| {
+        let (x, y) = (width as f64 / 2.0, height as f64 / 2.0);
+        cairo.set_source_color(&color);
+        cairo.arc(x, y, x.min(y), 0.0, std::f64::consts::TAU);
+        let _ = cairo.fill();
+    });
+    dot
 }
 
 impl Window {
@@ -183,6 +200,7 @@ impl Window {
 
         let menu = gio::Menu::new();
         menu.append(Some(tr!("Synchronize", "Синхронизировать")), Some("win.sync"));
+        menu.append(Some(tr!("Settings", "Настройки")), Some("win.settings"));
         menu.append(Some(tr!("About", "О приложении")), Some("win.about"));
         menu.append(Some(tr!("Log Out…", "Выйти…")), Some("win.logout"));
         let menu_button = gtk::MenuButton::builder()
@@ -267,6 +285,9 @@ impl Window {
 
         self.action("sync", &["<Control>r", "F5"], Self::kick);
         self.action("new-note", &["<Control>n"], |w| w.note_action(NoteAction::New));
+        self.action("settings", &["<Control>comma"], |w| {
+            w.settings();
+        });
         self.action("about", &[], Self::about);
         self.action("logout", &[], Self::ask_logout);
         self.action("close", &["<Control>w", "<Control>q"], |w| w.window.close());
@@ -442,7 +463,7 @@ impl Window {
 
     fn login_again(&self) {
         let this = self.this.clone();
-        login::show(&self.app, Some(self.account.clone()), move |_, session| {
+        login::show(&self.app, Some(self.account.clone()), None, move |_, session| {
             if let Some(window) = this.upgrade() {
                 window.banner.set_revealed(false);
                 window.online.set(None);
@@ -535,8 +556,13 @@ impl Window {
                 .ellipsize(gtk::pango::EllipsizeMode::End)
                 .max_width_chars(24)
                 .build();
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            if let Ok(color) = gdk::RGBA::parse(&project.color) {
+                content.append(&color_dot(color));
+            }
+            content.append(&label);
             let tab = gtk::ToggleButton::builder()
-                .child(&label)
+                .child(&content)
                 .tooltip_text(&project.name)
                 .active(self.project.get() == Some(project.id))
                 .css_classes(["flat"])
@@ -744,6 +770,43 @@ impl Window {
     }
 
     // Меню.
+
+    pub fn settings(&self) -> adw::PreferencesDialog {
+        let this = self.this.clone();
+        settings::show(&self.window, move || {
+            if let Some(window) = this.upgrade() {
+                window.reopen();
+            }
+        })
+    }
+
+    /// Открывает окно заново, уже на другом языке.
+    fn reopen(&self) {
+        let Some(window) = self.this.upgrade().filter(|w| !w.logging_out.get()) else { return };
+        if !self.editor.flush() {
+            return;
+        }
+        self.window.set_sensitive(false);
+        let (worker, keyring) = (self.worker.take(), self.keyring.clone());
+        let hold = self.app.hold();
+        glib::spawn_future_local(async move {
+            let tokens = gio::spawn_blocking(move || {
+                if let Some(worker) = worker {
+                    worker.stop();
+                }
+                // Без хранилища ключей сессия живёт только в памяти этого окна.
+                if keyring.failed() { keyring.load() } else { None }
+            })
+            .await
+            .unwrap_or_default();
+            // Пока поток останавливался, окно могли закрыть.
+            if window.window.is_visible() {
+                window.window.close();
+                Window::show(&window.app, window.store.clone(), window.account.clone(), tokens);
+            }
+            drop(hold);
+        });
+    }
 
     fn about(&self) {
         adw::AboutDialog::builder()

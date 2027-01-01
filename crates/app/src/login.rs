@@ -1,7 +1,7 @@
 //! Окно входа.
 
 use crate::i18n::lang;
-use crate::tr;
+use crate::{settings, tr};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use private_notes_core::http::{LoginError, Session, is_insecure, login, server_urls};
@@ -42,10 +42,12 @@ pub fn login_message(error: &LoginError) -> String {
 }
 
 /// Показывает окно и вызывает `done` с адресом сервера и сессией. При повторном
-/// входе (`expired`) годится только тот же аккаунт.
+/// входе (`expired`) годится только тот же аккаунт. `reopen` открывает такое же окно
+/// на другом языке; без него настроек в окне нет.
 pub fn show(
     app: &adw::Application,
     expired: Option<Account>,
+    reopen: Option<Rc<dyn Fn()>>,
     done: impl Fn(String, Session) + 'static,
 ) -> adw::ApplicationWindow {
     let server = adw::EntryRow::builder()
@@ -108,7 +110,8 @@ pub fn show(
     }
 
     let view = adw::ToolbarView::new();
-    view.add_top_bar(&adw::HeaderBar::new());
+    let header = adw::HeaderBar::new();
+    view.add_top_bar(&header);
     view.set_content(Some(&page));
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -117,6 +120,25 @@ pub fn show(
         .default_height(720)
         .content(&view)
         .build();
+
+    if let Some(reopen) = reopen {
+        let button = gtk::Button::builder()
+            .icon_name("emblem-system-symbolic")
+            .tooltip_text(tr!("Settings", "Настройки"))
+            .build();
+        let window = window.downgrade();
+        button.connect_clicked(move |_| {
+            let Some(parent) = window.upgrade() else { return };
+            let (window, reopen) = (window.clone(), reopen.clone());
+            settings::show(&parent, move || {
+                reopen();
+                if let Some(window) = window.upgrade() {
+                    window.close();
+                }
+            });
+        });
+        header.pack_start(&button);
+    }
 
     server.connect_changed({
         let insecure = insecure.clone();
