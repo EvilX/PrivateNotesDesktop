@@ -1,0 +1,87 @@
+//! Текстовое поле, которое рисует маркеры списков слева от пунктов.
+
+use super::buffer::{INDENT, line_kind};
+use gtk::prelude::*;
+use gtk::subclass::prelude::*;
+use gtk::{glib, graphene};
+use private_notes_core::markdown::Kind;
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct RichView;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for RichView {
+        const NAME: &'static str = "PrivateNotesRichView";
+        type Type = super::RichView;
+        type ParentType = gtk::TextView;
+    }
+
+    impl ObjectImpl for RichView {}
+    impl WidgetImpl for RichView {}
+
+    impl TextViewImpl for RichView {
+        fn snapshot_layer(&self, layer: gtk::TextViewLayer, snapshot: gtk::Snapshot) {
+            self.parent_snapshot_layer(layer, snapshot.clone());
+            // В слое под текстом высота новых строк ещё не посчитана, и маркеры слиплись бы.
+            if layer != gtk::TextViewLayer::AboveText {
+                return;
+            }
+            let view = self.obj();
+            let visible = view.visible_rect();
+            let (mut line, _) = view.line_at_y(visible.y());
+            loop {
+                let location = view.iter_location(&line);
+                if location.y() > visible.y() + visible.height() {
+                    return;
+                }
+                let marker = match line_kind(&line) {
+                    Kind::Item { checked: Some(true), .. } => "☑".to_owned(),
+                    Kind::Item { checked: Some(false), .. } => "☐".to_owned(),
+                    Kind::Item { number: Some(n), .. } => format!("{n}."),
+                    Kind::Item { level, .. } => ["•", "◦", "▪"][level as usize % 3].to_owned(),
+                    Kind::Quote => "┃".to_owned(),
+                    _ => String::new(),
+                };
+                if !marker.is_empty() {
+                    let layout = view.create_pango_layout(Some(&marker));
+                    let (width, height) = layout.pixel_size();
+                    let x = location.x() - width - 8;
+                    let y = location.y() + (location.height() - height) / 2;
+                    snapshot.save();
+                    snapshot.translate(&graphene::Point::new(x as f32, y as f32));
+                    snapshot.append_layout(&layout, &view.color());
+                    snapshot.restore();
+                }
+                if !line.forward_line() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct RichView(ObjectSubclass<imp::RichView>)
+        @extends gtk::TextView, gtk::Widget,
+        @implements gtk::Accessible, gtk::AccessibleText, gtk::Buildable, gtk::ConstraintTarget,
+            gtk::Scrollable;
+}
+
+impl RichView {
+    pub fn new(buffer: &gtk::TextBuffer) -> Self {
+        glib::Object::builder().property("buffer", buffer).build()
+    }
+
+    /// Строка, по чекбоксу которой щёлкнули. Координаты виджета.
+    pub fn checkbox_at(&self, x: f64, y: f64) -> Option<i32> {
+        let (x, y) = self.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
+        let (line, _) = self.line_at_y(y);
+        let left = self.iter_location(&line).x();
+        let on_marker = (left - INDENT..left).contains(&x);
+        let checkbox = matches!(line_kind(&line), Kind::Item { checked: Some(_), .. });
+        (on_marker && checkbox).then(|| line.line())
+    }
+}

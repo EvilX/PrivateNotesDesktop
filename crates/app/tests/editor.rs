@@ -1,0 +1,338 @@
+//! Нужен дисплей: xvfb-run -a cargo test -p private-notes --test editor
+
+use gtk::prelude::*;
+use private_notes::editor::Editor;
+use private_notes::editor::buffer::{RichBuffer, load, new_buffer, read};
+use private_notes_core::markdown::{Block, Kind, Span, Style, parse};
+use private_notes_core::store::{Id, NoteFilter, Store};
+use std::rc::Rc;
+
+const SAMPLE: &str = "# Заголовок\n\nобычный **жирный *оба*** ~~нет~~ `код` [сайт](http://a.b)\\\nвторая строка\n\n\
+    > цитата\n\n- a\n  1. b\n  2. c\n- [x] d\n- [ ] e\n\n```rust\nfn x() {\n\n}\n```\n\n\
+    ![План](attachment:0199f000-0000-7000-8000-000000000001)\n\n|a|\n|-|\n\nконец\n";
+
+fn bare(blocks: Vec<Block>) -> Vec<Block> {
+    blocks.into_iter().map(|b| Block { source: None, ..b }).collect()
+}
+
+fn item(text: &str) -> Block {
+    Block {
+        kind: Kind::Item { level: 0, number: None, checked: None },
+        spans: vec![Span::Text { text: text.into(), style: Style::default() }],
+        source: None,
+    }
+}
+
+#[gtk::test]
+fn buffer_roundtrip() {
+    let buffer = new_buffer();
+    for source in [SAMPLE, "", "a", "```\na\n```\n\n```\nb\n```\n", "-\n- a\n-\n", "#\n"] {
+        let blocks = bare(parse(source));
+        load(&buffer, &blocks, &|_| None);
+        assert_eq!(read(&buffer), blocks, "{source:?}");
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    store: Rc<Store>,
+    editor: Rc<Editor>,
+    note: Id,
+}
+
+impl Fixture {
+    fn new(text: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Rc::new(Store::open(dir.path()).unwrap());
+        let project = store.create_project("Дом").unwrap();
+        let note = store.create_note(project, None).unwrap();
+        store.save_note(note, "t", text).unwrap();
+        let editor = Editor::new(store.clone());
+        editor.open(Some(note));
+        Fixture { _dir: dir, store, editor, note }
+    }
+
+    fn rich(&self) -> &RichBuffer {
+        self.editor.rich()
+    }
+
+    fn buffer(&self) -> gtk::TextBuffer {
+        self.rich().buffer().clone()
+    }
+
+    /// Ставит курсор после первого вхождения `text`.
+    fn after(&self, text: &str) {
+        let buffer = self.buffer();
+        let start = buffer.start_iter();
+        let (_, end) = start.forward_search(text, gtk::TextSearchFlags::empty(), None).unwrap();
+        buffer.place_cursor(&end);
+    }
+
+    fn select(&self, text: &str) {
+        let buffer = self.buffer();
+        let found = buffer.start_iter().forward_search(text, gtk::TextSearchFlags::empty(), None);
+        let (start, end) = found.unwrap();
+        buffer.select_range(&start, &end);
+    }
+
+    fn typed(&self, text: &str) {
+        let buffer = self.buffer();
+        buffer.begin_user_action();
+        buffer.insert_at_cursor(text);
+        buffer.end_user_action();
+    }
+
+    fn text(&self) -> String {
+        self.store.note(self.note).unwrap().unwrap().text
+    }
+
+    fn saved(&self) -> String {
+        self.editor.flush();
+        self.text()
+    }
+}
+
+#[gtk::test]
+fn open_does_not_write() {
+    let f = Fixture::new("Title\n===\n\n\n* a\n");
+    let before = f.store.note(f.note).unwrap().unwrap();
+    f.editor.flush();
+    f.editor.open(None);
+    f.editor.open(Some(f.note));
+    f.editor.flush();
+    let after = f.store.note(f.note).unwrap().unwrap();
+    assert_eq!(before, after);
+}
+
+#[gtk::test]
+fn typing_keeps_other_blocks() {
+    let f = Fixture::new("Title\n===\n\nабзац\n\n* a\n* b\n\n|x|\n|-|\n");
+    f.after("абз");
+    f.typed("*");
+    assert_eq!(f.saved(), "Title\n===\n\nабз\\*ац\n\n* a\n* b\n\n|x|\n|-|\n");
+}
+
+#[gtk::test]
+fn bold_toggle_and_undo() {
+    let f = Fixture::new("один два\n");
+    f.select("два");
+    f.rich().toggle_style(|s| &mut s.bold);
+    assert_eq!(f.saved(), "один **два**\n");
+    f.editor.undo();
+    assert_eq!(f.saved(), "один два\n");
+    f.editor.redo();
+    assert_eq!(f.saved(), "один **два**\n");
+    f.select("два");
+    f.rich().toggle_style(|s| &mut s.bold);
+    assert_eq!(f.saved(), "один два\n");
+}
+
+#[gtk::test]
+fn typing_continues_the_style() {
+    let f = Fixture::new("**ab** c\n");
+    f.after("ab");
+    f.typed("X");
+    assert_eq!(f.saved(), "**abX** c\n");
+    f.rich().toggle_style(|s| &mut s.bold);
+    f.typed("Y");
+    assert_eq!(f.saved(), "**abX**Y c\n");
+}
+
+#[gtk::test]
+fn typing_after_a_link_is_plain() {
+    let f = Fixture::new("[ab](http://x)\n");
+    f.after("ab");
+    f.typed("X");
+    assert_eq!(f.saved(), "[ab](http://x)X\n");
+    f.after("a");
+    f.typed("Y");
+    assert_eq!(f.saved(), "[aYb](http://x)X\n");
+}
+
+#[gtk::test]
+fn enter_in_list() {
+    let f = Fixture::new("- a\n- b\n");
+    f.after("a");
+    assert!(f.rich().enter());
+    f.typed("x");
+    assert_eq!(bare(read(&f.buffer())), [item("a"), item("x"), item("b")]);
+    f.after("b");
+    f.rich().enter();
+    f.rich().enter();
+    f.typed("конец");
+    assert_eq!(f.saved(), "- a\n- x\n- b\n\nконец\n");
+}
+
+#[gtk::test]
+fn numbers_follow_edits() {
+    let f = Fixture::new("1. a\n2. b\n3. c\n");
+    f.after("a");
+    f.rich().enter();
+    f.typed("x");
+    assert_eq!(f.saved(), "1. a\n2. x\n3. b\n4. c\n");
+}
+
+#[gtk::test]
+fn indent_makes_a_nested_item() {
+    let f = Fixture::new("- a\n- b\n");
+    f.after("b");
+    assert!(f.rich().indent(1));
+    assert_eq!(f.saved(), "- a\n  - b\n");
+    f.rich().indent(-1);
+    assert_eq!(f.saved(), "- a\n- b\n");
+}
+
+#[gtk::test]
+fn backspace_removes_the_block_kind() {
+    let f = Fixture::new("# a\n");
+    let buffer = f.buffer();
+    buffer.place_cursor(&buffer.start_iter());
+    assert!(f.rich().backspace());
+    assert_eq!(f.saved(), "a\n");
+    assert!(!f.rich().backspace());
+}
+
+#[gtk::test]
+fn joining_keeps_the_first_kind() {
+    let f = Fixture::new("# a\n\nb\n");
+    let buffer = f.buffer();
+    let mut start = buffer.iter_at_line(0).unwrap();
+    start.forward_to_line_end();
+    let mut end = buffer.iter_at_line(1).unwrap();
+    buffer.delete(&mut start, &mut end);
+    assert_eq!(f.saved(), "# ab\n");
+}
+
+/// Удаление последнего перевода строки не снимает вид с последней строки.
+#[gtk::test]
+fn delete_at_the_very_end_keeps_the_kind() {
+    let f = Fixture::new("# a\n");
+    f.after("a");
+    let buffer = f.buffer();
+    buffer.begin_user_action();
+    buffer.delete(&mut f.rich().cursor(), &mut buffer.end_iter());
+    buffer.end_user_action();
+    assert_eq!(read(&buffer), bare(parse("# a\n")));
+    f.typed("b");
+    assert_eq!(f.saved(), "# ab\n");
+}
+
+#[gtk::test]
+fn block_buttons() {
+    let f = Fixture::new("a\n\nb\n");
+    let buffer = f.buffer();
+    buffer.select_range(&buffer.start_iter(), &buffer.end_iter());
+    f.rich().set_kind(&Kind::Item { level: 0, number: Some(1), checked: None });
+    assert_eq!(f.saved(), "1. a\n2. b\n");
+    f.rich().set_kind(&Kind::Paragraph);
+    assert_eq!(f.saved(), "a\n\nb\n");
+}
+
+#[gtk::test]
+fn checkbox_toggles() {
+    let f = Fixture::new("- [ ] a\n");
+    f.rich().toggle_check(0);
+    assert_eq!(f.saved(), "- [x] a\n");
+}
+
+#[gtk::test]
+fn pasted_lines_stay_text() {
+    let f = Fixture::new("x\n");
+    f.after("x");
+    f.typed("\n# a\n- b");
+    assert_eq!(f.saved(), "x\n\n\\# a\n\n\\- b\n");
+}
+
+#[gtk::test]
+fn typing_in_an_empty_note() {
+    let f = Fixture::new("");
+    f.typed("привет");
+    assert_eq!(f.saved(), "привет\n");
+}
+
+#[gtk::test]
+fn code_keeps_empty_lines() {
+    let f = Fixture::new("");
+    f.rich().set_kind(&Kind::Code { lang: String::new() });
+    f.typed("a");
+    f.rich().enter();
+    f.rich().enter();
+    f.typed("b");
+    assert_eq!(f.saved(), "```\na\n\nb\n```\n");
+}
+
+#[gtk::test]
+fn remote_update_refreshes_clean_note() {
+    let f = Fixture::new("старый\n");
+    f.store.save_note(f.note, "новый", "чужой\n").unwrap();
+    f.editor.refresh();
+    assert_eq!(f.editor.title(), "новый");
+    assert_eq!(read(&f.buffer()), bare(parse("чужой\n")));
+}
+
+#[gtk::test]
+fn remote_update_keeps_typed_text() {
+    let f = Fixture::new("старый\n");
+    f.after("старый");
+    f.typed(" мой");
+    f.store.save_note(f.note, "t", "чужой\n").unwrap();
+    f.editor.refresh();
+    assert_eq!(f.text(), "чужой\n");
+    // Редактор остаётся на своей версии, теперь это отдельная заметка.
+    let current = f.editor.note().unwrap();
+    assert_ne!(current, f.note);
+    assert_eq!(f.store.note(current).unwrap().unwrap().text, "старый мой\n");
+    assert_eq!(read(&f.buffer()), bare(parse("старый мой\n")));
+}
+
+#[gtk::test]
+fn deleted_note_with_typed_text_is_restored() {
+    let f = Fixture::new("x\n");
+    f.after("x");
+    f.typed("y");
+    f.store.delete_note(f.note).unwrap();
+    f.editor.refresh();
+    let current = f.editor.note().unwrap();
+    assert_eq!(f.store.note(current).unwrap().unwrap().text, "xy\n");
+    // Без правок заметка просто закрывается.
+    f.store.delete_note(current).unwrap();
+    f.editor.refresh();
+    assert_eq!(f.editor.note(), None);
+}
+
+#[gtk::test]
+fn switching_saves_immediately() {
+    let f = Fixture::new("x\n");
+    let project = f.store.projects().unwrap()[0].id;
+    let other = f.store.create_note(project, None).unwrap();
+    f.after("x");
+    f.typed("y");
+    f.editor.open(Some(other));
+    assert_eq!(f.text(), "xy\n");
+    assert_eq!(f.store.notes(project, NoteFilter::All).unwrap().len(), 2);
+}
+
+#[gtk::test]
+fn autosave_happens_after_a_second() {
+    let f = Fixture::new("x\n");
+    f.after("x");
+    f.typed("y");
+    assert_eq!(f.text(), "x\n");
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(1300);
+    while std::time::Instant::now() < end {
+        gtk::glib::MainContext::default().iteration(false);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(f.text(), "xy\n");
+}
+
+#[gtk::test]
+fn large_note_is_quick() {
+    let f = Fixture::new(&"слово **жирное** и ещё текст в абзаце\n\n".repeat(25_000)); // 1 млн символов
+    let begin = std::time::Instant::now();
+    f.after("слово");
+    f.typed("!");
+    f.saved();
+    let spent = begin.elapsed();
+    assert!(spent.as_secs_f32() < 3.0, "{spent:?}");
+}

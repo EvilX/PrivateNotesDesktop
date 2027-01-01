@@ -327,6 +327,7 @@ fn model() -> impl Strategy<Value = Vec<Block>> {
 
 /// Номер пункта может сдвинуться из-за соседей.
 fn unnumbered(blocks: Vec<Block>) -> Vec<Block> {
+    let blocks = blocks.into_iter().map(|b| Block { source: None, ..b }).collect();
     let mut blocks = normalize(blocks);
     for block in &mut blocks {
         if let Kind::Item { number: Some(n), .. } = &mut block.kind {

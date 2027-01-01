@@ -164,9 +164,20 @@ pub fn render(blocks: &[Block]) -> String {
     }
     let blocks = normalize(blocks.to_vec());
     let expected = without_numbers(blocks.clone());
+    let same = |text: &str| {
+        let parsed = without_numbers(parse(text));
+        if parsed == expected {
+            return true;
+        }
+        let bare = |blocks: &[Block]| {
+            let blocks = blocks.iter().map(|b| Block { source: None, ..b.clone() }).collect();
+            without_numbers(normalize(blocks))
+        };
+        bare(&parsed) == bare(&expected)
+    };
     [Keep::All, Keep::ExceptItems, Keep::OnlyRaw]
         .into_iter()
         .map(|keep| assemble(&blocks, keep))
-        .find(|text| without_numbers(normalize(parse(text))) == expected)
+        .find(|text| same(text))
         .unwrap_or_else(|| assemble(&blocks, Keep::All))
 }

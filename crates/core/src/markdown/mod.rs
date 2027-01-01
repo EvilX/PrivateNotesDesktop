@@ -86,6 +86,8 @@ pub fn normalize(blocks: Vec<Block>) -> Vec<Block> {
     let mut numbers: Vec<Option<u64>> = Vec::new();
     for mut block in blocks {
         match &mut block.kind {
+            // Разобранный исходник уже в нужном виде, а посимвольный обход дорог.
+            _ if block.source.is_some() => {}
             Kind::Code { lang } => {
                 *lang = lang.replace(['\n', '\r'], "").trim().to_owned();
                 let text = block.plain().replace("\r\n", "\n");

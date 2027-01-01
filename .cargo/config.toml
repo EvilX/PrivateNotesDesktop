@@ -1,0 +1,3 @@
+# pkg-config из Homebrew не видит системный GTK. Переменная окружения важнее.
+[env]
+PKG_CONFIG = "/usr/bin/pkg-config"

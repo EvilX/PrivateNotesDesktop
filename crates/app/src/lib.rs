@@ -1,0 +1,16 @@
+pub mod app;
+pub mod categories;
+pub mod dialogs;
+pub mod editor;
+pub mod i18n;
+pub mod login;
+pub mod notes;
+pub mod secrets;
+pub mod window;
+
+pub const APP_ID: &str = "io.github.evilx.PrivateNotes";
+
+/// Добавляется к заголовку своей версии заметки, если её изменили и на сервере.
+pub fn conflict_suffix() -> &'static str {
+    tr!("(conflict)", "(конфликт)")
+}
