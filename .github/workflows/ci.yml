@@ -50,7 +50,7 @@ jobs:
       - name: Tests
         run: |
           cargo test --release --locked -p private-notes-core
-          GDK_BACKEND=x11 xvfb-run -a cargo test --release --locked -p private-notes
+          GDK_BACKEND=x11 xvfb-run -a cargo test --release --locked --no-fail-fast -p private-notes
 
   rpm:
     name: RPM (Fedora 45, ${{ matrix.arch }})

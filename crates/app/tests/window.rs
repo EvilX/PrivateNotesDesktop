@@ -322,8 +322,14 @@ fn theme_and_zoom_are_in_the_menu() {
     let editor = f.window.editor();
     let buffer = text.buffer();
     buffer.place_cursor(&buffer.iter_at_line(150).unwrap());
-    editor.scroll_to_cursor();
-    pause();
+    // Пока высота длинного текста не досчитана, GTK останавливается раньше.
+    for _ in 0..20 {
+        editor.scroll_to_cursor();
+        pause();
+        if editor.top_line() > 50 {
+            break;
+        }
+    }
     let (top, before) = (editor.top_line(), indent());
     assert!(top > 50);
     for _ in 0..20 {

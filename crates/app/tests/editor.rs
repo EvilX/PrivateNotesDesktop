@@ -408,6 +408,20 @@ fn wait(ms: u64) {
     }
 }
 
+/// Ждёт, пока прокрутка остановится: на медленной машине это дольше любой разумной паузы.
+fn settled_line(f: &Fixture) -> i32 {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut line = f.editor.top_line();
+    loop {
+        wait(400);
+        let now = f.editor.top_line();
+        if now == line || std::time::Instant::now() > end {
+            return now;
+        }
+        line = now;
+    }
+}
+
 #[gtk::test]
 fn remote_update_keeps_the_scroll() {
     let text: String = (0..300).map(|i| format!("строка {i}\n\n")).collect();
@@ -418,14 +432,20 @@ fn remote_update_keeps_the_scroll() {
     wait(400);
     let buffer = f.buffer();
     buffer.place_cursor(&buffer.iter_at_line(150).unwrap());
-    f.editor.scroll_to_cursor();
-    wait(400);
-    let before = f.editor.top_line();
+    // Пока высота длинного текста не досчитана, GTK останавливается раньше.
+    let mut before = 0;
+    for _ in 0..20 {
+        f.editor.scroll_to_cursor();
+        before = settled_line(&f);
+        if before > 50 {
+            break;
+        }
+    }
     assert!(before > 50, "{before}");
     f.store.save_note(f.note, "t", &format!("{text}конец\n")).unwrap();
     f.editor.refresh();
-    wait(400);
-    assert!(f.editor.top_line().abs_diff(before) <= 1, "{before} → {}", f.editor.top_line());
+    let after = settled_line(&f);
+    assert!(after.abs_diff(before) <= 1, "{before} → {after}");
     window.destroy();
 }
 
