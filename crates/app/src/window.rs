@@ -25,11 +25,16 @@ use private_notes_core::remote::{RAttachment, Remote, ServerId};
 use private_notes_core::store::{self, Category, Id, NoteFilter, Pending, Project, Store};
 use private_notes_core::worker::{Event, Worker};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+const PLACES: &str = "places";
+/// Последнее место, выбранное в диалоге переноса.
+const LAST_NOTE_MOVE: &str = "last-note-move";
+const LAST_CATEGORY_MOVE: &str = "last-category-move";
 const SYNC_DELAY: Duration = Duration::from_secs(2);
 /// Дольше ждать восстановленную заметку незачем: человек уже занят другим.
 const ARRIVAL: Duration = Duration::from_secs(30);
@@ -64,6 +69,8 @@ pub struct Window {
     projects: RefCell<Vec<Project>>,
     project: Cell<Option<Id>>,
     filter: Cell<NoteFilter>,
+    /// Что было открыто в каждом проекте.
+    places: RefCell<HashMap<Id, Position>>,
     /// `None` до первого ответа.
     online: Cell<Option<bool>>,
     reload_queued: Cell<bool>,
@@ -71,6 +78,43 @@ pub struct Window {
     give_up: Cell<bool>,
     logging_out: Cell<bool>,
     this: Weak<Window>,
+}
+
+/// Категория и заметка, открытые в проекте.
+type Position = (NoteFilter, Option<Id>);
+
+fn filter_text(filter: NoteFilter) -> String {
+    match filter {
+        NoteFilter::All => "all".into(),
+        NoteFilter::Uncategorized => "none".into(),
+        NoteFilter::Category(id) => id.to_string(),
+    }
+}
+
+fn parse_filter(text: &str) -> NoteFilter {
+    match text {
+        "none" => NoteFilter::Uncategorized,
+        id => id.parse().map_or(NoteFilter::All, NoteFilter::Category),
+    }
+}
+
+/// Строка на проект: проект, категория, заметка.
+fn places_text(places: &HashMap<Id, Position>) -> String {
+    let line = |(project, (filter, note)): (&Id, &Position)| {
+        let note = note.map(|id| id.to_string()).unwrap_or_default();
+        format!("{project} {} {note}", filter_text(*filter))
+    };
+    places.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+fn parse_places(text: &str) -> HashMap<Id, Position> {
+    let parse = |line: &str| {
+        let mut parts = line.split(' ');
+        let project = parts.next()?.parse().ok()?;
+        let filter = parse_filter(parts.next()?);
+        Some((project, (filter, parts.next().and_then(|id| id.parse().ok()))))
+    };
+    text.lines().filter_map(parse).collect()
 }
 
 pub fn status_text(online: Option<bool>, pending: Pending) -> String {
@@ -171,11 +215,12 @@ impl Window {
                 project: Cell::new(
                     store.meta("project").ok().flatten().and_then(|id| id.parse().ok()),
                 ),
-                filter: Cell::new(match store.meta("category").ok().flatten().as_deref() {
-                    Some("none") => NoteFilter::Uncategorized,
-                    Some(id) => id.parse().map_or(NoteFilter::All, NoteFilter::Category),
-                    None => NoteFilter::All,
-                }),
+                filter: Cell::new(parse_filter(
+                    &store.meta("category").ok().flatten().unwrap_or_default(),
+                )),
+                places: RefCell::new(parse_places(
+                    &store.meta(PLACES).ok().flatten().unwrap_or_default(),
+                )),
                 online: Cell::new(None),
                 reload_queued: Cell::new(false),
                 give_up: Cell::new(false),
@@ -435,11 +480,6 @@ impl Window {
 
     fn closing(&self) {
         let (width, height) = self.window.default_size();
-        let category = match self.filter.get() {
-            NoteFilter::All => None,
-            NoteFilter::Uncategorized => Some("none".to_owned()),
-            NoteFilter::Category(id) => Some(id.to_string()),
-        };
         // После выхода из аккаунта база уже стёрта, и писать в неё нечего.
         if app::account(&self.store).is_some() {
             for (key, value) in [
@@ -448,7 +488,8 @@ impl Window {
                 ("categories_width", Some(self.outer.position().to_string())),
                 ("notes_width", Some(self.inner.position().to_string())),
                 ("project", self.project.get().map(|id| id.to_string())),
-                ("category", category),
+                ("category", Some(filter_text(self.filter.get()))),
+                (PLACES, Some(places_text(&self.places.borrow()))),
             ] {
                 let _ = self.store.set_meta(key, value.as_deref());
             }
@@ -914,6 +955,19 @@ impl Window {
             let next = if typing { None } else { selected };
             self.notes.select(if self.editor.open(next) { next } else { current });
         }
+        self.remember_position();
+    }
+
+    /// Запоминает, что открыто в проекте, чтобы вернуться на то же место.
+    fn remember_position(&self) {
+        let Some(project) = self.project.get() else { return };
+        // Найденная поиском заметка бывает из другого проекта.
+        let note = self.editor.note().filter(|id| self.project_of(*id) == Some(project));
+        self.places.borrow_mut().insert(project, (self.filter.get(), note));
+    }
+
+    fn project_of(&self, note: Id) -> Option<Id> {
+        self.store.note(note).ok().flatten().map(|note| note.info.project)
     }
 
     fn update_status(&self) {
@@ -925,18 +979,23 @@ impl Window {
         )));
     }
 
-    fn select_project(&self, id: Id) {
+    pub fn select_project(&self, id: Id) {
         if self.project.get() == Some(id) {
             return;
         }
         self.arriving.set(None);
-        if !self.editor.open(None) {
+        self.remember_position();
+        let place = self.places.borrow().get(&id).copied();
+        let (filter, note) = place.unwrap_or((NoteFilter::All, None));
+        // Заметку могли удалить или унести: тогда список выберет другую.
+        let note = note.filter(|note| self.project_of(*note) == Some(id));
+        if !self.editor.open(note) {
             // Вкладки перестроятся и покажут прежний проект.
             self.projects.borrow_mut().clear();
             return self.queue_reload();
         }
         self.project.set(Some(id));
-        self.filter.set(NoteFilter::All);
+        self.filter.set(filter);
         self.notes.clear_search();
         self.queue_reload();
     }
@@ -1045,8 +1104,21 @@ impl Window {
         self.check(places.collect())
     }
 
-    pub fn open_category(&self, id: Id) {
-        self.category_action(CategoryAction::Select(NoteFilter::Category(id)));
+    /// Куда перенесли в прошлый раз. Если того проекта больше нет — `None`.
+    fn last_place(
+        &self,
+        key: &str,
+        places: &[(Project, Vec<Category>)],
+    ) -> Option<(Id, Option<Id>)> {
+        let saved = self.store.meta(key).ok()??;
+        let (project, category) = saved.split_once(' ')?;
+        let project = project.parse().ok()?;
+        places.iter().any(|(p, _)| p.id == project).then(|| (project, category.parse().ok()))
+    }
+
+    fn remember_place(&self, key: &str, (project, category): (Id, Option<Id>)) {
+        let category = category.map(|id| id.to_string()).unwrap_or_default();
+        self.check(self.store.set_meta(key, Some(&format!("{project} {category}"))));
     }
 
     /// Уносит категорию в другой проект. Если открыта она сама или вложенная в неё,
@@ -1066,7 +1138,7 @@ impl Window {
         self.local_change();
     }
 
-    fn category_action(&self, action: CategoryAction) {
+    pub fn category_action(&self, action: CategoryAction) {
         let Some(project) = self.project.get() else { return };
         match action {
             CategoryAction::Select(filter) => {
@@ -1109,19 +1181,20 @@ impl Window {
                 let Some(places) = self.places() else { return };
                 let all = places.iter().flat_map(|(_, categories)| categories);
                 let Some(category) = all.into_iter().find(|c| c.id == id).cloned() else { return };
-                let place = self.later(move |w, (target, parent): &(Id, Option<Id>)| {
-                    if *target == project {
+                let current = (category.project, category.parent);
+                let place = self.later(move |w, place @ (target, parent): &(Id, Option<Id>)| {
+                    w.remember_place(LAST_CATEGORY_MOVE, *place);
+                    if *place == current {
+                        // То же место: порядок среди соседей не меняется.
+                    } else if *target == project {
                         w.category_action(CategoryAction::Place(id, *parent, None));
                     } else {
                         w.carry_category(id, *target, *parent);
                     }
                 });
-                let current = (category.project, category.parent);
-                choose_category_place(&self.window, places, &category, move |project, parent| {
-                    // То же место: порядок среди соседей не меняется.
-                    if (project, parent) != current {
-                        place(&(project, parent));
-                    }
+                let first = self.last_place(LAST_CATEGORY_MOVE, &places).unwrap_or(current);
+                choose_category_place(&self.window, places, id, first, move |project, parent| {
+                    place(&(project, parent));
                 });
             }
             CategoryAction::Rename(id) => {
@@ -1152,7 +1225,7 @@ impl Window {
         }
     }
 
-    fn note_action(&self, action: NoteAction) {
+    pub fn note_action(&self, action: NoteAction) {
         let Some(project) = self.project.get() else { return };
         match action {
             NoteAction::Select(id) => {
@@ -1162,6 +1235,8 @@ impl Window {
                 }
                 if !self.notes.query().is_empty() {
                     self.show_place(id);
+                } else {
+                    self.remember_position();
                 }
             }
             NoteAction::New => {
@@ -1192,16 +1267,18 @@ impl Window {
             NoteAction::Move(id) => {
                 let Some(Some(note)) = self.check(self.store.note(id)) else { return };
                 let Some(places) = self.places() else { return };
-                let change = self.later(move |w, (project, category): &(Id, Option<Id>)| {
-                    w.editor.flush();
-                    w.check(w.store.move_note(id, *project, *category));
-                });
-                let place = (note.info.project, note.info.category);
-                let titles = (tr!("Move Note", "Переместить заметку"), tr!("Move", "Переместить"));
-                choose_note_place(&self.window, titles, places, place, move |project, category| {
-                    if (project, category) != place {
-                        change(&(project, category));
+                let current = (note.info.project, note.info.category);
+                let change = self.later(move |w, place: &(Id, Option<Id>)| {
+                    w.remember_place(LAST_NOTE_MOVE, *place);
+                    if *place != current {
+                        w.editor.flush();
+                        w.check(w.store.move_note(id, place.0, place.1));
                     }
+                });
+                let first = self.last_place(LAST_NOTE_MOVE, &places).unwrap_or(current);
+                let titles = (tr!("Move Note", "Переместить заметку"), tr!("Move", "Переместить"));
+                choose_note_place(&self.window, titles, places, first, move |project, category| {
+                    change(&(project, category));
                 });
             }
             NoteAction::Delete(id) => {

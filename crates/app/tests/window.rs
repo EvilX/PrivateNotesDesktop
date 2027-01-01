@@ -3,9 +3,11 @@
 use adw::prelude::*;
 use gtk::{gio, glib};
 use private_notes::app;
+use private_notes::categories::CategoryAction;
+use private_notes::notes::NoteAction;
 use private_notes::window::Window;
 use private_notes_core::http::Tokens;
-use private_notes_core::store::Store;
+use private_notes_core::store::{NoteFilter, Store};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -770,7 +772,7 @@ fn opened_category_is_followed_to_another_project() {
     wait(Duration::from_millis(300), || false);
     assert!(!shown("Сад") && shown("Кухня"));
 
-    f.window.open_category(id("Кухня"));
+    f.window.category_action(CategoryAction::Select(NoteFilter::Category(id("Кухня"))));
     wait(Duration::from_millis(300), || false);
     let note = f.window.editor().note();
     assert!(note.is_some());
@@ -778,4 +780,166 @@ fn opened_category_is_followed_to_another_project() {
     assert!(wait(Duration::from_secs(3), || shown("Сад") && shown("Кухня")));
     assert_eq!(f.window.editor().note(), note);
     window.close();
+}
+
+fn press(widget: &gtk::Widget, label: &str) -> bool {
+    if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+        let mut all = Vec::new();
+        labels(widget, &mut all);
+        if all.iter().any(|text| text == label) {
+            button.emit_clicked();
+            return true;
+        }
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if press(&widget, label) {
+            return true;
+        }
+        child = widget.next_sibling();
+    }
+    false
+}
+
+/// Диалог переноса открывается на месте, выбранном в прошлый раз.
+#[gtk::test]
+fn move_dialogs_remember_the_last_place() {
+    let f = start("LastPlace", |store| {
+        let home = store.create_project("Дом").unwrap();
+        let away = store.create_project("Ранчо").unwrap();
+        store.create_category(home, None, "Кухня").unwrap();
+        store.create_category(home, None, "Сад").unwrap();
+        store.create_category(away, None, "Амбар").unwrap();
+        for title in ["a", "b"] {
+            let id = store.create_note(home, None).unwrap();
+            store.save_note(id, title, "x\n").unwrap();
+        }
+    });
+    let window = f.application.windows()[0].clone().downcast::<adw::ApplicationWindow>().unwrap();
+    let projects = f.store.projects().unwrap();
+    let (home, away) = (projects[0].id, projects[1].id);
+    let barn = f.store.categories(away).unwrap()[0].id;
+    // Открытый диалог: что выбрано в обеих строках.
+    let rows = || {
+        let dialog = window.visible_dialog().unwrap();
+        let first = find::<adw::ComboRow>(dialog.upcast_ref()).unwrap();
+        let second = first.next_sibling().and_downcast::<adw::ComboRow>().unwrap();
+        (first, second)
+    };
+    let chosen = || {
+        let name = |row: adw::ComboRow| {
+            row.selected_item().and_downcast::<gtk::StringObject>().unwrap().string().to_string()
+        };
+        let (first, second) = rows();
+        (name(first), name(second))
+    };
+    let answer = |label: &str| {
+        let dialog = window.visible_dialog().unwrap();
+        press(dialog.upcast_ref(), label);
+        assert!(wait(Duration::from_secs(3), || window.visible_dialog().is_none()));
+    };
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+
+    let notes = f.store.notes(home, NoteFilter::All).unwrap();
+    f.window.note_action(NoteAction::Move(notes[0].id));
+    assert_eq!(chosen(), pair("Дом", "No Category"));
+    rows().0.set_selected(1);
+    rows().1.set_selected(1);
+    answer("Move");
+    let info = f.store.note(notes[0].id).unwrap().unwrap().info;
+    assert_eq!((info.project, info.category), (away, Some(barn)));
+    f.window.note_action(NoteAction::Move(notes[1].id));
+    assert_eq!(chosen(), pair("Ранчо", "Амбар"));
+    answer("Cancel");
+
+    // У категорий своё место.
+    let id = |name: &str| {
+        f.store.categories(home).unwrap().into_iter().find(|c| c.name == name).unwrap().id
+    };
+    f.window.category_action(CategoryAction::Move(id("Сад")));
+    assert_eq!(chosen(), pair("Дом", "Top Level"));
+    rows().0.set_selected(1);
+    rows().1.set_selected(1);
+    answer("Move");
+    assert!(f.store.categories(away).unwrap().iter().any(|c| c.parent == Some(barn)));
+    let kitchen = id("Кухня");
+    f.window.category_action(CategoryAction::Move(kitchen));
+    assert_eq!(chosen(), pair("Ранчо", "Амбар"));
+    answer("Cancel");
+
+    // Того проекта больше нет.
+    f.store.delete_project(away).unwrap();
+    f.window.reload();
+    f.window.category_action(CategoryAction::Move(kitchen));
+    assert_eq!(chosen(), pair("Дом", "Top Level"));
+    answer("Cancel");
+    window.close();
+}
+
+/// Возвращение в проект открывает прежние категорию и заметку, и после перезапуска тоже.
+#[gtk::test]
+fn projects_remember_what_was_open() {
+    let f = start("Places", |store| {
+        let home = store.create_project("Дом").unwrap();
+        let away = store.create_project("Ранчо").unwrap();
+        let kitchen = store.create_category(home, None, "Кухня").unwrap();
+        for (project, category, title) in [
+            (home, None, "лишняя"),
+            (home, Some(kitchen), "a"),
+            (home, Some(kitchen), "b"),
+            (home, Some(kitchen), "c"),
+            (away, None, "r"),
+        ] {
+            let id = store.create_note(project, category).unwrap();
+            store.save_note(id, title, "x\n").unwrap();
+        }
+    });
+    let projects = f.store.projects().unwrap();
+    let (home, away) = (projects[0].id, projects[1].id);
+    let kitchen = f.store.categories(home).unwrap()[0].id;
+    let settle = || wait(Duration::from_millis(300), || false);
+    let filter = NoteFilter::Category(kitchen);
+    f.window.category_action(CategoryAction::Select(filter));
+    settle();
+    // Средняя: её не выбрали бы ни как первую, ни как последнюю.
+    let first = f.window.editor().note().unwrap();
+    let inside = f.store.notes(home, filter).unwrap();
+    let chosen = inside.iter().find(|n| n.title == "b").unwrap().id;
+    assert_ne!(first, chosen);
+    f.window.note_action(NoteAction::Select(chosen));
+
+    f.window.select_project(away);
+    settle();
+    assert_eq!(f.store.note(f.window.editor().note().unwrap()).unwrap().unwrap().info.title, "r");
+    f.window.select_project(home);
+    settle();
+    assert_eq!(f.window.editor().note(), Some(chosen));
+    let shown = |text: &str| {
+        let mut all = Vec::new();
+        f.application.windows().iter().for_each(|w| labels(w.upcast_ref(), &mut all));
+        all.iter().any(|label| label == text)
+    };
+    assert!(shown("c") && !shown("лишняя"), "открыта не та категория");
+
+    // Перезапуск из другого проекта.
+    f.window.select_project(away);
+    settle();
+    f.application.windows()[0].close();
+    settle();
+    let account = app::account(&f.store).unwrap();
+    let again = Window::show(&f.application, f.store.clone(), account, None);
+    settle();
+    again.select_project(home);
+    settle();
+    assert_eq!(again.editor().note(), Some(chosen));
+
+    // Заметку и категорию тем временем удалили.
+    again.select_project(away);
+    settle();
+    f.store.delete_category(kitchen).unwrap();
+    again.select_project(home);
+    settle();
+    let info = f.store.note(again.editor().note().unwrap()).unwrap().unwrap().info;
+    assert_eq!(info.title, "лишняя");
+    f.application.windows()[0].close();
 }

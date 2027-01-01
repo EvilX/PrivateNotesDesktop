@@ -189,7 +189,8 @@ pub fn choose_note_place(
 pub fn choose_category_place(
     parent: &impl IsA<gtk::Widget>,
     places: Vec<(Project, Vec<Category>)>,
-    category: &Category,
+    category: Id,
+    current: (Id, Option<Id>),
     action: impl Fn(Id, Option<Id>) + 'static,
 ) {
     // Высоту ветки считают по всем категориям сразу: сама она в другом проекте.
@@ -199,13 +200,12 @@ pub fn choose_category_place(
         let paths = category_paths(&categories).into_iter();
         options.extend(
             paths
-                .filter(|(target, _)| check_place(&all, category.id, Some(*target)).is_ok())
+                .filter(|(target, _)| check_place(&all, category, Some(*target)).is_ok())
                 .map(|(target, path)| (Some(target), path)),
         );
         (project, options)
     });
     let titles = (tr!("Move Category", "Переместить категорию"), tr!("Move", "Переместить"));
-    let current = (category.project, category.parent);
     let title = tr!("Into Category", "Внутрь категории");
     choose_place(parent, titles, title, options.collect(), current, action);
 }

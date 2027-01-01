@@ -102,8 +102,11 @@ pub fn show(
     store: Rc<Store>,
     restored: impl Fn(Restored) + 'static,
 ) -> Rc<Trash> {
-    let dialog =
-        adw::PreferencesDialog::builder().title(tr!("Trash", "Корзина")).content_width(640).build();
+    let dialog = adw::PreferencesDialog::builder()
+        .title(tr!("Trash", "Корзина"))
+        .content_width(640)
+        .content_height(parent.as_ref().height() * 9 / 10)
+        .build();
     let trash = Rc::new_cyclic(|this: &Weak<Trash>| {
         let section = |kind| {
             let this = this.clone();

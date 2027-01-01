@@ -632,3 +632,27 @@ fn old_server_has_no_list_of_links() {
     let dialog = account::show(&window("OldLinks"), remote(base), || (), |_| ());
     assert!(wait(|| shows(&dialog, "The server cannot list the links yet")));
 }
+
+/// Корзина занимает 90 % высоты окна программы.
+#[gtk::test]
+fn trash_is_tall() {
+    let (base, _) = serve(|_, _| (200, json!({"count": 0, "next": null, "results": []})));
+    for height in [600, 900] {
+        let window = window(&format!("Tall{height}"));
+        window.set_default_size(1000, height);
+        // Тени оконного менеджера уменьшают заданный размер.
+        let before = Instant::now();
+        wait(|| before.elapsed() > Duration::from_millis(300));
+        let height = window.height();
+        let (_dir, store) = store();
+        let trash = private_notes::trash::show(&window, remote(base.clone()), store, |_| ());
+        let shown = || {
+            let view = all::<adw::ToolbarView>(&trash.dialog).first().map(|v| v.height());
+            view == Some(height * 9 / 10)
+        };
+        let done = wait(shown);
+        let heights: Vec<_> =
+            all::<adw::ToolbarView>(&trash.dialog).iter().map(|v| v.height()).collect();
+        assert!(done, "{height}: {heights:?}");
+    }
+}
