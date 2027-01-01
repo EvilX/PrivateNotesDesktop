@@ -120,7 +120,7 @@ fn tag(buffer: &gtk::TextBuffer, name: &str) -> gtk::TextTag {
                 tag.set_background_rgba(Some(&GREY));
             }
             _ if name.starts_with("l:") => {
-                tag.set_foreground_rgba(Some(&gdk::RGBA::new(0.21, 0.52, 0.89, 1.0)));
+                crate::palette::color_link(&tag);
                 tag.set_underline(gtk::pango::Underline::Single);
             }
             _ => {}

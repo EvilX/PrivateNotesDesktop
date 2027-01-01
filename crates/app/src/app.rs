@@ -2,7 +2,7 @@
 
 use crate::login::Account;
 use crate::window::Window;
-use crate::{APP_ID, i18n, login, tr};
+use crate::{APP_ID, i18n, login, palette, tr};
 use adw::prelude::*;
 use gtk::glib;
 use private_notes_core::store::{self, Store};
@@ -31,6 +31,17 @@ pub fn run() -> glib::ExitCode {
              .drop-below > box { box-shadow: 0 3px @accent_bg_color; }
              .drop-above:drop(active), .drop-below:drop(active) { box-shadow: none; }
              .drop-inside { box-shadow: inset 0 0 0 2px @accent_bg_color; }
+             .palettes { background: none; }
+             .palettes > flowboxchild { padding: 2px; border-radius: 14px; background: none;
+                 border: 2px solid transparent; }
+             .palettes > flowboxchild:hover { border-color: alpha(currentColor, 0.2); }
+             .palettes > flowboxchild:selected { border-color: @accent_bg_color; }
+             .palette { padding: 12px; border-radius: 10px;
+                 box-shadow: inset 0 0 0 1px alpha(currentColor, 0.12); }
+             .palette .swatch { min-height: 16px; border-radius: 5px; }
+             .palette-check { min-width: 20px; min-height: 20px; border-radius: 10px; opacity: 0;
+                 background: @accent_bg_color; color: @accent_fg_color; -gtk-icon-size: 14px; }
+             flowboxchild:selected .palette-check { opacity: 1; }
              .tree-arrow { min-width: 20px; min-height: 20px; padding: 0; }",
         );
         gtk::style_context_add_provider_for_display(
@@ -38,6 +49,7 @@ pub fn run() -> glib::ExitCode {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        palette::load();
     });
     app.connect_activate(activate);
     app.run()

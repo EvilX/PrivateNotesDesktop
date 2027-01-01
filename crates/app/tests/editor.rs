@@ -437,3 +437,13 @@ fn small_headings_are_kept() {
     f.typed("!");
     assert_eq!(f.saved(), "##### мелкий!\n\nx\n");
 }
+
+#[gtk::test]
+fn many_links_open_quickly() {
+    let text: String = (0..10_000).map(|i| format!("[x](https://example.com/{i})\n\n")).collect();
+    let begin = std::time::Instant::now();
+    let _f = Fixture::new(&text);
+    let spent = begin.elapsed();
+    println!("10 000 ссылок: {spent:?}");
+    assert!(spent.as_secs_f32() < 5.0, "{spent:?}");
+}

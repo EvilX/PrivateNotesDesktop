@@ -1,11 +1,13 @@
 pub mod app;
 pub mod categories;
+pub mod config;
 pub mod dialogs;
 pub mod dragging;
 pub mod editor;
 pub mod i18n;
 pub mod login;
 pub mod notes;
+pub mod palette;
 pub mod secrets;
 pub mod settings;
 pub mod tabs;

@@ -252,3 +252,44 @@ fn many_tabs_scroll() {
     assert!(seen("29 проект") && !right.is_sensitive());
     window.close();
 }
+
+/// Палитра меняет открытое окно сразу и остаётся после перезапуска.
+#[gtk::test]
+fn palette_is_chosen_in_settings() {
+    use private_notes::palette::{self, PALETTES};
+    let mut f = start("Palette", |store| {
+        let project = store.create_project("Дом").unwrap();
+        let note = store.create_note(project, None).unwrap();
+        store
+            .save_note(
+                note,
+                "a",
+                "[x](https://example.com)
+",
+            )
+            .unwrap();
+    });
+    f.silent.take();
+    palette::load();
+    assert_eq!(PALETTES[palette::index()].id, "gnome");
+    let text = find::<gtk::TextView>(f.application.windows()[0].upcast_ref()).unwrap();
+    let link = || {
+        let tags = text.buffer().start_iter().tags();
+        tags.iter().find_map(|tag| tag.foreground_rgba()).unwrap()
+    };
+    let before = (link(), text.color());
+
+    let dialog = f.window.settings();
+    wait(Duration::from_millis(200), || false);
+    let cards = find::<gtk::FlowBox>(dialog.upcast_ref()).unwrap();
+    assert_eq!(cards.selected_children()[0].index() as usize, palette::index());
+    let dracula = PALETTES.iter().position(|p| p.id == "dracula").unwrap();
+    cards.select_child(&cards.child_at_index(dracula as i32).unwrap());
+    wait(Duration::from_millis(500), || false);
+    assert_ne!(link(), before.0);
+    assert_ne!(text.color(), before.1);
+
+    palette::load();
+    assert_eq!(palette::index(), dracula);
+    f.application.windows()[0].close();
+}
