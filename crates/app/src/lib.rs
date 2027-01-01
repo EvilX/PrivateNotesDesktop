@@ -7,6 +7,7 @@ pub mod login;
 pub mod notes;
 pub mod secrets;
 pub mod settings;
+pub mod tabs;
 pub mod window;
 
 pub const APP_ID: &str = "io.github.evilx.PrivateNotes";

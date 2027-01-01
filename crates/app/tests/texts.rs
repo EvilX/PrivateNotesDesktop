@@ -57,3 +57,11 @@ fn category_paths_follow_the_tree() {
     let names: Vec<_> = paths.into_iter().map(|(_, name)| name).collect();
     assert_eq!(names, ["Кухня", "Кухня / Техника", "Сад"]);
 }
+
+#[test]
+fn tab_shows_at_most_32_characters() {
+    use private_notes::tabs::short_name;
+    let fits = "я".repeat(32);
+    assert_eq!(short_name(&fits), fits);
+    assert_eq!(short_name(&"я".repeat(33)), format!("{}…", "я".repeat(31)));
+}

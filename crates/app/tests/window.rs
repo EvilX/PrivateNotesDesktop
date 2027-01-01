@@ -202,3 +202,53 @@ fn window_can_be_closed_without_saving() {
     db.execute_batch("DROP TRIGGER full").unwrap();
     assert!(gone, "окно осталось");
 }
+
+fn by_tip(widget: &gtk::Widget, tip: &str) -> Option<gtk::Widget> {
+    if widget.tooltip_text().is_some_and(|t| t == tip) {
+        return Some(widget.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = by_tip(&widget, tip) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+/// Вкладки не помещаются: есть стрелки, выбранная вкладка видна, окно не распирает.
+#[gtk::test]
+fn many_tabs_scroll() {
+    let mut f = start("Tabs", |store| {
+        store.create_project("00").unwrap();
+    });
+    f.silent.take();
+    let window = f.application.windows()[0].clone();
+    let get = |tip: &str| by_tip(window.upcast_ref(), tip).unwrap();
+    let pause = || wait(Duration::from_millis(500), || false);
+    assert!(!get("Scroll Right").is_visible());
+    for i in 1..30 {
+        f.store.create_project(&format!("{i:02} проект")).unwrap();
+    }
+    f.window.reload();
+    pause();
+    assert!(window.width() <= 1200, "{}", window.width());
+    let (left, right) = (get("Scroll Left"), get("Scroll Right"));
+    assert!(right.is_visible() && right.is_sensitive() && !left.is_sensitive());
+    let area = right.prev_sibling().unwrap();
+    let seen = |tip: &str| {
+        let b = get(tip).compute_bounds(&area).unwrap();
+        b.x() >= -1.0 && b.x() + b.width() <= area.width() as f32 + 1.0
+    };
+    assert!(seen("00") && !seen("29 проект"));
+
+    right.downcast_ref::<gtk::Button>().unwrap().emit_clicked();
+    pause();
+    assert!(left.is_sensitive() && !seen("00"));
+
+    get("29 проект").downcast::<gtk::ToggleButton>().unwrap().set_active(true);
+    pause();
+    assert!(seen("29 проект") && !right.is_sensitive());
+    window.close();
+}

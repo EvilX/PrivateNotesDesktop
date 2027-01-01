@@ -1,15 +1,16 @@
 //! Главное окно: вкладки проектов, три колонки, строка состояния.
 
 use crate::categories::{Categories, CategoryAction};
-use crate::dialogs::{ask_name, choose_category, confirm, on_context_menu, popup_menu};
+use crate::dialogs::{ask_name, choose_category, confirm, popup_menu};
 use crate::editor::{Editor, EditorEvent};
 use crate::i18n::lang;
 use crate::login::{self, Account};
 use crate::notes::{NoteAction, Notes, restore_selection};
 use crate::secrets::Keyring;
+use crate::tabs::{TabAction, Tabs};
 use crate::{APP_ID, app, conflict_suffix, settings, tr};
 use adw::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::{gio, glib};
 use private_notes_core::http::{HttpRemote, TokenStore, Tokens};
 use private_notes_core::store::{self, Id, NoteFilter, Pending, Project, Store};
 use private_notes_core::worker::{Event, Worker};
@@ -28,7 +29,7 @@ pub struct Window {
     account: Account,
     keyring: Arc<Keyring>,
     worker: RefCell<Option<Worker>>,
-    tabs: gtk::Box,
+    tabs: Rc<Tabs>,
     content: gtk::Stack,
     banner: adw::Banner,
     toasts: adw::ToastOverlay,
@@ -69,23 +70,6 @@ pub fn status_text(online: Option<bool>, pending: Pending) -> String {
     parts.join("   ")
 }
 
-/// Цветная метка проекта, как в веб-клиенте.
-fn color_dot(color: gdk::RGBA) -> gtk::DrawingArea {
-    let dot = gtk::DrawingArea::builder()
-        .content_width(10)
-        .content_height(10)
-        .valign(gtk::Align::Center)
-        .css_name("project-color")
-        .build();
-    dot.set_draw_func(move |_, cairo, width, height| {
-        let (x, y) = (width as f64 / 2.0, height as f64 / 2.0);
-        cairo.set_source_color(&color);
-        cairo.arc(x, y, x.min(y), 0.0, std::f64::consts::TAU);
-        let _ = cairo.fill();
-    });
-    dot
-}
-
 impl Window {
     /// `tokens` — новые токены сразу после входа.
     pub fn show(
@@ -95,6 +79,7 @@ impl Window {
         tokens: Option<Tokens>,
     ) -> Rc<Self> {
         let window = Rc::new_cyclic(|this: &Weak<Window>| {
+            let on_tab = this.clone();
             let on_category = this.clone();
             let on_note = this.clone();
             let number = |key, default| {
@@ -119,7 +104,13 @@ impl Window {
                 keyring: Arc::new(Keyring::new(&account.server, &account.email)),
                 account,
                 worker: RefCell::new(None),
-                tabs: gtk::Box::new(gtk::Orientation::Horizontal, 4),
+                tabs: Tabs::new(move |action| {
+                    let Some(window) = on_tab.upgrade() else { return };
+                    match action {
+                        TabAction::Select(id) => window.select_project(id),
+                        TabAction::Menu(id, tab, at) => window.project_menu(&tab, at, id),
+                    }
+                }),
                 content: gtk::Stack::new(),
                 banner: adw::Banner::new(tr!(
                     "The session has ended. Changes are kept on this computer",
@@ -183,21 +174,6 @@ impl Window {
                 window.new_project();
             }
         });
-        let tabs = gtk::ScrolledWindow::builder()
-            .vscrollbar_policy(gtk::PolicyType::Never)
-            .hscrollbar_policy(gtk::PolicyType::External)
-            .propagate_natural_width(true)
-            .child(&self.tabs)
-            .build();
-        // Обычное колесо мыши листает вкладки вбок.
-        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
-        let adjustment = tabs.hadjustment();
-        wheel.connect_scroll(move |_, _, dy| {
-            adjustment.set_value(adjustment.value() + dy * 60.0);
-            glib::Propagation::Stop
-        });
-        tabs.add_controller(wheel);
-
         let menu = gio::Menu::new();
         menu.append(Some(tr!("Synchronize", "Синхронизировать")), Some("win.sync"));
         menu.append(Some(tr!("Settings", "Настройки")), Some("win.settings"));
@@ -213,7 +189,7 @@ impl Window {
         let header = adw::HeaderBar::new();
         // Пустой заголовок отдаёт всё место вкладкам.
         header.set_title_widget(Some(&gtk::Box::new(gtk::Orientation::Horizontal, 0)));
-        header.pack_start(&tabs);
+        header.pack_start(self.tabs.widget());
         header.pack_start(&plus);
         header.pack_end(&menu_button);
 
@@ -500,9 +476,9 @@ impl Window {
         }
         let changed = project != self.project.get() || *self.projects.borrow() != projects;
         self.project.set(project);
-        if changed || self.tabs.first_child().is_none() {
+        if changed || self.tabs.is_empty() {
             *self.projects.borrow_mut() = projects;
-            self.rebuild_tabs();
+            self.tabs.show(&self.projects.borrow(), project);
         }
         self.update_status();
         let Some(project) = project else {
@@ -543,48 +519,6 @@ impl Window {
             "The server rejected some changes. They are kept on this computer",
             "Сервер отклонил часть изменений. Они хранятся на этом компьютере"
         )));
-    }
-
-    fn rebuild_tabs(&self) {
-        while let Some(tab) = self.tabs.first_child() {
-            self.tabs.remove(&tab);
-        }
-        let mut group: Option<gtk::ToggleButton> = None;
-        for project in self.projects.borrow().iter() {
-            let label = gtk::Label::builder()
-                .label(&project.name)
-                .ellipsize(gtk::pango::EllipsizeMode::End)
-                .max_width_chars(24)
-                .build();
-            let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            if let Ok(color) = gdk::RGBA::parse(&project.color) {
-                content.append(&color_dot(color));
-            }
-            content.append(&label);
-            let tab = gtk::ToggleButton::builder()
-                .child(&content)
-                .tooltip_text(&project.name)
-                .active(self.project.get() == Some(project.id))
-                .css_classes(["flat"])
-                .build();
-            tab.set_group(group.as_ref());
-            let id = project.id;
-            let this = self.this.clone();
-            tab.connect_toggled(move |tab| {
-                if let Some(window) = this.upgrade().filter(|_| tab.is_active()) {
-                    window.select_project(id);
-                }
-            });
-            let this = self.this.clone();
-            let weak = tab.downgrade();
-            on_context_menu(&tab, move |at| {
-                if let (Some(window), Some(tab)) = (this.upgrade(), weak.upgrade()) {
-                    window.project_menu(&tab, at, id);
-                }
-            });
-            self.tabs.append(&tab);
-            group = Some(tab);
-        }
     }
 
     fn select_project(&self, id: Id) {
