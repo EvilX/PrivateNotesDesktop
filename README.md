@@ -72,7 +72,7 @@ sudo dnf install cargo gcc gtk4-devel libadwaita-devel
 
 ```sh
 cargo test -p private-notes-core
-GDK_BACKEND=x11 xvfb-run -a -s '-screen 0 1280x1024x24' cargo test -p private-notes
+GTK_IM_MODULE=gtk-im-context-simple GDK_BACKEND=x11 xvfb-run -a -s '-screen 0 1280x1024x24' cargo test -p private-notes
 ./scripts/live-test.sh ../private-notes   # с настоящим сервером в Docker
 ```
 

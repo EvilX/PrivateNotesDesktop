@@ -134,10 +134,8 @@ impl Notes {
                 .build();
             let pin = gtk::Image::builder()
                 .icon_name("view-pin-symbolic")
-                .pixel_size(11)
-                .halign(gtk::Align::Center)
-                .valign(gtk::Align::Start)
-                .can_target(false)
+                .pixel_size(12)
+                .valign(gtk::Align::Center)
                 .css_classes(["dim-label"])
                 .tooltip_text(tr!("Pinned", "Закреплена"))
                 .build();
@@ -152,7 +150,7 @@ impl Notes {
             let button = gtk::Button::builder()
                 .icon_name("view-more-symbolic")
                 .tooltip_text(tr!("Note Actions", "Действия с заметкой"))
-                .valign(gtk::Align::End)
+                .valign(gtk::Align::Center)
                 .focus_on_click(false)
                 .css_classes(["flat", "note-actions"])
                 .build();
@@ -160,12 +158,9 @@ impl Notes {
                 "Note Actions",
                 "Действия с заметкой"
             ))]);
-            // Булавка над точками. Кнопка внизу, чтобы они не задевали друг друга, и стоит
-            // на одном месте у всех заметок.
-            let side = gtk::Overlay::builder().child(&button).build();
-            side.add_overlay(&pin);
             row.append(&error);
-            row.append(&side);
+            row.append(&pin);
+            row.append(&button);
             item.set_child(Some(&row));
             let dragged = item.downgrade();
             dragging::source(&row, move || {
@@ -202,7 +197,7 @@ impl Notes {
             let title = text.first_child().and_downcast::<gtk::Label>().unwrap();
             let date = text.last_child().and_downcast::<gtk::Label>().unwrap();
             let error = text.next_sibling().unwrap();
-            let pin = row.last_child().unwrap().last_child().unwrap();
+            let pin = error.next_sibling().unwrap();
             let empty = info.title.trim().is_empty();
             title.set_label(if empty {
                 tr!("Untitled", "Без названия")

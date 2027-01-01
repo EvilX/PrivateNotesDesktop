@@ -373,6 +373,13 @@ fn notes_are_ordered_from_the_menu() {
         all.into_iter().filter(|l| ["а", "б", "в"].contains(&l.as_str())).collect::<String>()
     };
     assert_eq!(titles(), "бав");
+    // Булавка стоит слева от кнопки меню, на одной высоте с ней.
+    let pin = by_tip(list.upcast_ref(), "Pinned").unwrap();
+    let menu = by_tip(list.upcast_ref(), "Note Actions").unwrap();
+    let place = |w: &gtk::Widget| w.compute_bounds(&list).unwrap();
+    let (pin, menu) = (place(&pin), place(&menu));
+    assert!(pin.x() + pin.width() <= menu.x(), "{pin:?} {menu:?}");
+    assert!((pin.center().y() - menu.center().y()).abs() <= 1.0, "{pin:?} {menu:?}");
     let opened = f.window.editor().note();
     let button = by_tip(window.upcast_ref(), "Sort Notes").unwrap();
     button.activate_action("notes.order", Some(&"title".to_variant())).unwrap();
