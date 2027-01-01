@@ -14,6 +14,25 @@
 
 ## Установка
 
+Fedora 45:
+
+```sh
+sudo dnf config-manager addrepo --from-repofile=https://evilx.github.io/PrivateNotesDesktop/private-notes.repo
+sudo dnf install private-notes
+```
+
+Ubuntu 26.04:
+
+```sh
+sudo install -d /etc/apt/keyrings
+curl -fsSL https://evilx.github.io/PrivateNotesDesktop/key.gpg | sudo tee /etc/apt/keyrings/private-notes.gpg > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/private-notes.gpg] https://evilx.github.io/PrivateNotesDesktop/deb $(. /etc/os-release && echo $VERSION_CODENAME) main" \
+  | sudo tee /etc/apt/sources.list.d/private-notes.list
+sudo apt update && sudo apt install private-notes
+```
+
+### Из исходников
+
 Нужны Rust 1.95 или новее, GTK 4.14+ и libadwaita 1.5+. В Fedora:
 
 ```sh
@@ -57,3 +76,7 @@ xvfb-run -a cargo test -p private-notes
 Новая версия пишется в `Cargo.toml`, `packaging/private-notes.spec` (вместе с `%changelog`) и `data/io.github.evilx.PrivateNotes.metainfo.xml`. Метка `v*` собирает пакеты для Fedora 45 и Ubuntu 26.04, прикладывает их к выпуску GitHub и обновляет репозитории dnf и apt в ветке `gh-pages`. Для подписи нужен секрет `GPG_PRIVATE_KEY` — закрытый ключ без пароля.
 
 В `.cargo/config.toml` указан системный `/usr/bin/pkg-config`, потому что версия из Homebrew не находит GTK. Если у вас он в другом месте, задайте переменную `PKG_CONFIG`.
+
+## Лицензия
+
+Copyright 2027 Leonid Nasedkin. [Apache 2.0](LICENSE).

@@ -2,6 +2,7 @@
 <component type="desktop-application">
   <id>io.github.evilx.PrivateNotes</id>
   <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
   <name>Private Notes</name>
   <summary>Notes on your own server, available offline</summary>
   <summary xml:lang="ru">Заметки на своём сервере, доступные без сети</summary>

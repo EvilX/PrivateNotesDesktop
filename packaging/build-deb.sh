@@ -27,9 +27,7 @@ cargo test --release --locked -p private-notes-core
 packaging/install-files.sh "$ROOT"
 DOC=$ROOT/usr/share/doc/$NAME
 install -Dm0644 -t "$DOC" README.md
-printf 'Copyright 2027 EvilX. All rights reserved.\n%s\n' \
-    "https://github.com/EvilX/PrivateNotesDesktop" > "$DOC/copyright"
-chmod 0644 "$DOC/copyright"
+install -Dm0644 LICENSE "$DOC/copyright"
 
 # dpkg-shlibdeps требует debian/control в текущем каталоге.
 SHLIBS_TMP=$(mktemp -d)
@@ -44,7 +42,7 @@ cat > "$ROOT/DEBIAN/control" <<END
 Package: $NAME
 Version: $DEB_VERSION
 Architecture: $ARCH
-Maintainer: EvilX <EvilX@users.noreply.github.com>
+Maintainer: Leonid Nasedkin <leonidnasedkin@gmail.com>
 Installed-Size: $SIZE
 Depends: $DEPENDS, hicolor-icon-theme, adwaita-icon-theme
 Recommends: gnome-keyring

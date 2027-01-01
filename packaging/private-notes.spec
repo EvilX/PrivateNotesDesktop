@@ -6,8 +6,7 @@ Name:           private-notes
 Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Notes on your own server, available offline
-# Лицензия проекта ещё не выбрана.
-License:        LicenseRef-All-Rights-Reserved
+License:        Apache-2.0
 URL:            https://github.com/EvilX/PrivateNotesDesktop
 Source0:        %{name}-%{version}.tar.gz
 # Зависимости Cargo (cargo vendor), чтобы собирать без сети.
@@ -53,6 +52,7 @@ packaging/install-files.sh %{buildroot}
 cargo test --release --offline --locked -p private-notes-core
 
 %files
+%license LICENSE
 %doc README.md
 %{_bindir}/private-notes
 %{_datadir}/applications/%{app_id}.desktop
@@ -61,5 +61,5 @@ cargo test --release --offline --locked -p private-notes-core
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
-* Fri Jan 01 2027 EvilX <EvilX@users.noreply.github.com> - 0.1.0-1
+* Fri Jan 01 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 0.1.0-1
 - First release
