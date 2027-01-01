@@ -226,14 +226,14 @@ impl Remote for HttpRemote { .. }
 ```
 
 **Решения:**
-- Отбрасываются пробелы, `/` в конце и хвосты `/config…`, `/api…`. Без схемы сначала `https://`, затем `http://`. Переход на `http` для нелокального адреса `login` не делает сам: пользователь вводит `http://` явно. Сервер опознаётся по `setup_complete` в `GET /status`.
+- Отбрасываются пробелы, `/` в конце и хвосты `/config…`, `/api…`. Без схемы: `https://`, а для локальных адресов затем и `http://`. Для остальных `http://` пользователь вводит явно. Сервер опознаётся по `setup_complete` в `GET /status`.
 - Таймауты: соединение 10 с, запрос 60 с. Перенаправления не переносят `Authorization` на другой хост.
 - 401 `token_not_valid`: одно обновление под мьютексом, `save` до повтора запроса, один повтор. Отказ обновления с 401 — `SessionExpired`; сбой сети при обновлении — `Offline`, токены остаются.
 - Ответ 2xx не JSON или без ожидаемых полей — `Offline`. 5xx — `Offline`; 429 — `RetryAfter`, без заголовка 60 с.
 - Списки: `page_size=200`, заметки с `ordering=created_at`; число уникальных id должно равняться `count`, иначе список читается заново, после трёх попыток `Offline`.
 
 - [ ] **Step 1: Тесты:**
-  - `address_variants`: `notes.example.com` → `[https…, ]` без `http`; `localhost:8000` → `https`, затем `http`; `https://a.b/`, `https://a.b/config/` → `https://a.b`; `ftp://x` и пустая строка → `BadAddress`.
+  - `address_variants`: `notes.example.com` → только `https://notes.example.com`; `localhost:8000` → `https`, затем `http`; `https://a.b/`, `https://a.b/config/` → `https://a.b`; `ftp://x` и пустая строка → `BadAddress`.
   - `insecure_detection`: `http://notes.example.com` — да; `http://192.168.1.5:8000`, `http://localhost`, `https://…` — нет.
   - `captive_portal_is_offline`: 200 с `text/html` → `Offline`.
   - `refresh_saves_before_retry`: порядок — `save` новой пары, затем повтор с новым access.
