@@ -9,3 +9,7 @@ edition = "2024"
 [profile.release]
 lto = "thin"
 strip = true
+
+# Тесты на случайных данных без оптимизации идут в разы дольше.
+[profile.dev]
+opt-level = 1
