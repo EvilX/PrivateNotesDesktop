@@ -44,6 +44,9 @@ pub struct Window {
     /// `None` до первого ответа.
     online: Cell<Option<bool>>,
     reload_queued: Cell<bool>,
+    /// Закрыть, даже если заметка не сохранилась.
+    give_up: Cell<bool>,
+    logging_out: Cell<bool>,
     this: Weak<Window>,
 }
 
@@ -131,6 +134,8 @@ impl Window {
                 }),
                 online: Cell::new(None),
                 reload_queued: Cell::new(false),
+                give_up: Cell::new(false),
+                logging_out: Cell::new(false),
                 store,
                 this: this.clone(),
             }
@@ -140,6 +145,10 @@ impl Window {
         window.start_worker(tokens);
         window.window.present();
         window
+    }
+
+    pub fn editor(&self) -> &Editor {
+        &self.editor
     }
 
     fn build(&self) {
@@ -272,9 +281,13 @@ impl Window {
         // Окно владеет собой, пока его не закроют.
         let owner = RefCell::new(self.this.upgrade());
         self.window.connect_close_request(move |_| {
-            if let Some(window) = owner.take() {
-                window.closing();
+            let Some(window) = owner.take() else { return glib::Propagation::Proceed };
+            if !window.editor.flush() && !window.give_up.get() {
+                window.ask_give_up();
+                owner.replace(Some(window));
+                return glib::Propagation::Stop;
             }
+            window.closing();
             glib::Propagation::Proceed
         });
     }
@@ -291,8 +304,26 @@ impl Window {
         self.app.set_accels_for_action(&format!("win.{name}"), keys);
     }
 
+    fn ask_give_up(&self) {
+        let this = self.this.clone();
+        confirm(
+            &self.window,
+            tr!("The Note Is Not Saved", "Заметка не сохранена"),
+            tr!(
+                "It could not be written to disk. Copy the text or free some space and try again",
+                "Её не удалось записать на диск. Скопируйте текст или освободите место и повторите"
+            ),
+            tr!("Close Without Saving", "Закрыть без сохранения"),
+            move || {
+                if let Some(window) = this.upgrade() {
+                    window.give_up.set(true);
+                    window.window.close();
+                }
+            },
+        );
+    }
+
     fn closing(&self) {
-        self.editor.flush();
         let (width, height) = self.window.default_size();
         let category = match self.filter.get() {
             NoteFilter::All => None,
@@ -359,7 +390,10 @@ impl Window {
                 }
             })
             .await;
-            let Some(window) = this.upgrade().filter(|w| w.window.is_visible()) else { return };
+            let Some(window) = this.upgrade() else { return };
+            if !window.window.is_visible() || window.logging_out.get() {
+                return;
+            }
             let Ok(remote) = remote else { return };
             if keyring.failed() {
                 window.toast(tr!(
@@ -465,6 +499,7 @@ impl Window {
         }
         self.categories.show(categories, self.filter.get());
 
+        let typing = self.editor.note().is_some() && self.editor.has_focus();
         self.editor.refresh();
         let Some(notes) = self.check(self.store.notes(project, self.filter.get())) else { return };
         let new: Vec<Id> = notes.iter().map(|n| n.id).collect();
@@ -472,7 +507,11 @@ impl Window {
         let selected = restore_selection(&self.notes.ids(), current, &new).or(new.first().copied());
         self.notes.show(notes, selected);
         if selected != current {
-            self.editor.open(selected);
+            // Заметку убрали на другом устройстве, пока в ней печатали: продолжение
+            // не должно попасть в соседнюю.
+
+            let next = if typing { None } else { selected };
+            self.notes.select(if self.editor.open(next) { next } else { current });
         }
     }
 
@@ -526,7 +565,11 @@ impl Window {
         if self.project.get() == Some(id) {
             return;
         }
-        self.editor.open(None);
+        if !self.editor.open(None) {
+            // Вкладки перестроятся и покажут прежний проект.
+            self.projects.borrow_mut().clear();
+            return self.queue_reload();
+        }
         self.project.set(Some(id));
         self.filter.set(NoteFilter::All);
         self.queue_reload();
@@ -601,8 +644,10 @@ impl Window {
         let Some(project) = self.project.get() else { return };
         match action {
             CategoryAction::Select(filter) => {
-                if self.filter.replace(filter) != filter {
-                    self.editor.open(None);
+                if self.filter.get() != filter {
+                    if self.editor.open(None) {
+                        self.filter.set(filter);
+                    }
                     self.queue_reload();
                 }
             }
@@ -650,11 +695,14 @@ impl Window {
         let Some(project) = self.project.get() else { return };
         match action {
             NoteAction::Select(id) => {
-                if self.editor.note() != Some(id) {
-                    self.editor.open(Some(id));
+                if self.editor.note() != Some(id) && !self.editor.open(Some(id)) {
+                    self.queue_reload();
                 }
             }
             NoteAction::New => {
+                if !self.editor.flush() {
+                    return;
+                }
                 let category = match self.filter.get() {
                     NoteFilter::Category(id) => Some(id),
                     _ => None,
@@ -738,27 +786,42 @@ impl Window {
         );
     }
 
-    fn logout(&self) {
+    /// Доводится до конца, даже если окно закроют: стереть заметки уже обещано.
+    pub fn logout(&self) {
+        let Some(window) = self.this.upgrade() else { return };
+        self.logging_out.set(true);
         self.window.set_sensitive(false);
-        self.editor.open(None);
+        self.editor.discard();
         let worker = self.worker.take();
         let (keyring, server) = (self.keyring.clone(), self.account.server.clone());
-        let this = self.this.clone();
+        let hold = self.app.hold();
         glib::spawn_future_local(async move {
-            let _ = gio::spawn_blocking(move || {
+            let remote = gio::spawn_blocking(move || {
                 if let Some(worker) = worker {
                     worker.stop();
                 }
-                HttpRemote::new(server, keyring, lang().into()).logout();
+                let remote = HttpRemote::new(server, keyring.clone(), lang().into());
+                keyring.clear();
+                remote
             })
             .await;
-            let Some(window) = this.upgrade() else { return };
-            if window.check(window.store.wipe()).is_none() {
+            let wiped = window.check(window.store.wipe()).is_some();
+            if wiped && window.window.is_visible() {
+                app::start(&window.app, window.store.clone());
+                window.window.close();
+            } else if !wiped {
+                // Сессии уже нет, но заметки на месте.
+                window.logging_out.set(false);
                 window.window.set_sensitive(true);
-                return;
+                window.event(Event::SessionExpired);
+                window.queue_reload();
             }
-            app::start(&window.app, window.store.clone());
-            window.window.close();
+            drop(window);
+            // Сервер может долго не отвечать, ждать его в окне незачем.
+            if let Ok(remote) = remote {
+                let _ = gio::spawn_blocking(move || remote.logout()).await;
+            }
+            drop(hold);
         });
     }
 }

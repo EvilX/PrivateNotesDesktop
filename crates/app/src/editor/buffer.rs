@@ -8,6 +8,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 use private_notes_core::markdown::{Block, Kind, Span, Style};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Отступ текста от края поля и ширина уровня списка.
@@ -458,6 +459,28 @@ impl RichBuffer {
     pub fn load(&self, blocks: &[Block], images: Images) {
         self.quietly(|| load(&self.buffer, blocks, images));
         *self.typing.borrow_mut() = None;
+    }
+
+    /// Меняет адреса картинок, не трогая текст и курсор.
+    pub fn retarget(&self, moved: &HashMap<String, String>) {
+        let mut at = self.buffer.start_iter();
+        loop {
+            for old in at.tags() {
+                let image = old.name().and_then(|name| parse_image(&name));
+                if let Some(Span::Image { alt, target }) = image
+                    && let Some(target) = moved.get(&target)
+                {
+                    let mut end = at;
+                    end.forward_to_tag_toggle(Some(&old));
+                    self.buffer.remove_tag(&old, &at, &end);
+                    let new = tag(&self.buffer, &image_name(&alt, target));
+                    self.buffer.apply_tag(&new, &at, &end);
+                }
+            }
+            if !at.forward_to_tag_toggle(None::<&gtk::TextTag>) {
+                return;
+            }
+        }
     }
 
     pub fn is_quiet(&self) -> bool {
@@ -942,6 +965,33 @@ fn style_at(from: &gtk::TextIter, to: &gtk::TextIter) -> Style {
         style.link = None;
     }
     style
+}
+
+/// Если документы отличаются только адресами картинок, возвращает замены.
+pub fn moved_targets(old: &[Block], new: &[Block]) -> Option<HashMap<String, String>> {
+    let mut moved = HashMap::new();
+    if old.len() != new.len() {
+        return None;
+    }
+    for (old, new) in old.iter().zip(new) {
+        if old.kind != new.kind || old.spans.len() != new.spans.len() {
+            return None;
+        }
+        for pair in old.spans.iter().zip(&new.spans) {
+            match pair {
+                (Span::Image { alt, target }, Span::Image { alt: new_alt, target: new_target })
+                    if alt == new_alt =>
+                {
+                    if target != new_target {
+                        moved.insert(target.clone(), new_target.clone());
+                    }
+                }
+                (old, new) if old == new => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(moved)
 }
 
 /// Адреса картинок в документе.

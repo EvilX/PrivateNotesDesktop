@@ -208,6 +208,14 @@ impl Notes {
         ]
     }
 
+    /// Выделяет заметку, не сообщая об этом как о выборе.
+    pub fn select(&self, id: Option<Id>) {
+        let index = id.and_then(|id| self.items.borrow().iter().position(|n| n.id == id));
+        self.updating.set(true);
+        self.selection.set_selected(index.map_or(gtk::INVALID_LIST_POSITION, |i| i as u32));
+        self.updating.set(false);
+    }
+
     pub fn show(&self, new: Vec<NoteInfo>, selected: Option<Id>) {
         self.updating.set(true);
         {
@@ -229,10 +237,9 @@ impl Notes {
                 self.model.splice(prefix as u32, removed as u32, &added);
             }
         }
-        let index = selected.and_then(|id| new.iter().position(|n| n.id == id));
         self.stack.set_visible_child_name(if new.is_empty() { "empty" } else { "list" });
         *self.items.borrow_mut() = new;
-        self.selection.set_selected(index.map_or(gtk::INVALID_LIST_POSITION, |i| i as u32));
         self.updating.set(false);
+        self.select(selected);
     }
 }

@@ -2,12 +2,12 @@
 
 use crate::remote::Remote;
 use crate::store::{Error, Pending, Store};
-use crate::sync::{SyncError, sync_until};
+use crate::sync::{ABANDON, FINISH, RUN, SyncError, sync_until};
 use async_channel::Receiver;
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ enum Command {
 pub struct Worker {
     commands: Sender<Command>,
     done: mpsc::Receiver<()>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<AtomicU8>,
 }
 
 /// Чаще перечитывать список при первой загрузке незачем.
@@ -52,7 +52,7 @@ impl Worker {
         let (commands, inbox) = mpsc::channel();
         let (finished, done) = mpsc::channel();
         let (events, receiver) = async_channel::unbounded();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicU8::new(RUN));
         let stopped = stop.clone();
         std::thread::spawn(move || {
             let send = |event| {
@@ -73,11 +73,17 @@ impl Worker {
         let _ = self.commands.send(Command::Kick);
     }
 
-    /// Ждёт конца текущего запроса, но не дольше 5 секунд.
+    /// Ждёт ответа на текущий запрос, но не дольше 5 секунд.
     pub fn stop(self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop_within(Duration::from_secs(5));
+    }
+
+    /// Ответ, пришедший позже `limit`, уже не применяется.
+    pub fn stop_within(self, limit: Duration) {
+        self.stop.store(FINISH, Ordering::Relaxed);
         let _ = self.commands.send(Command::Stop);
-        let _ = self.done.recv_timeout(Duration::from_secs(5));
+        let _ = self.done.recv_timeout(limit);
+        self.stop.store(ABANDON, Ordering::Relaxed);
     }
 }
 
@@ -90,7 +96,7 @@ fn run(
     delay: Duration,
     inbox: &mpsc::Receiver<Command>,
     send: &dyn Fn(Event),
-    stop: &AtomicBool,
+    stop: &AtomicU8,
 ) -> Result<(), Error> {
     let store = Store::open(dir)?;
     store.clear_errors()?;

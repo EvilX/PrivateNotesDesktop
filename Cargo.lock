@@ -1465,6 +1465,7 @@ dependencies = [
  "libadwaita",
  "oo7",
  "private-notes-core",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "uuid",

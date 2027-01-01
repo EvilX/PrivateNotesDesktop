@@ -116,7 +116,33 @@ fn nothing_is_applied_after_stop() {
     remote.on_next("projects", |_| std::thread::sleep(Duration::from_millis(300)));
     let (dir, worker, _events) = start(&remote);
     std::thread::sleep(Duration::from_millis(100));
-    worker.stop();
+    worker.stop_within(Duration::from_millis(50));
+    std::thread::sleep(Duration::from_millis(400));
     assert_eq!(remote.calls(), ["projects"]);
     assert!(Store::open(dir.path()).unwrap().projects().unwrap().is_empty());
+}
+
+/// Окно закрыли, пока сервер создавал заметку: ответ нужно запомнить, иначе
+/// в следующий раз она создастся ещё раз.
+#[test]
+fn answer_is_kept_when_stopped_during_create() {
+    let remote = FakeRemote::new();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let project = store.create_project("Дом").unwrap();
+    let note = store.create_note(project, None).unwrap();
+    store.save_note(note, "t", "x").unwrap();
+    remote.on_next("create_note", |_| std::thread::sleep(Duration::from_millis(400)));
+    let (worker, _events) = Worker::spawn(
+        dir.path().into(),
+        Box::new(remote.clone()),
+        "(конфликт)".into(),
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    worker.stop();
+    assert_eq!(*remote.calls().last().unwrap(), "create_note");
+    private_notes_core::sync::sync_once(&store, &remote, "", &|| ()).unwrap();
+    assert_eq!(remote.all_notes().len(), 1);
 }

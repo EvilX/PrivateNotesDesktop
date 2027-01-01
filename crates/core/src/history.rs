@@ -34,6 +34,10 @@ impl<T> History<T> {
         Some(state)
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.past.iter_mut().chain(&mut self.future)
+    }
+
     pub fn clear(&mut self) {
         self.past.clear();
         self.future.clear();

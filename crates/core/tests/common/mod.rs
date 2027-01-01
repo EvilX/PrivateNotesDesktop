@@ -193,6 +193,10 @@ impl FakeRemote {
         self.0.lock().unwrap().categories.clone()
     }
 
+    pub fn set_file(&self, url: &str, bytes: &[u8]) {
+        self.0.lock().unwrap().files.insert(url.into(), bytes.into());
+    }
+
     pub fn file(&self, url: &str) -> Option<Vec<u8>> {
         self.0.lock().unwrap().files.get(url).cloned()
     }

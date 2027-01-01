@@ -336,3 +336,95 @@ fn large_note_is_quick() {
     let spent = begin.elapsed();
     assert!(spent.as_secs_f32() < 3.0, "{spent:?}");
 }
+
+/// Пока база не записывается, текст остаётся в редакторе.
+#[gtk::test]
+fn failed_save_keeps_the_text() {
+    let f = Fixture::new("a\n");
+    let project = f.store.projects().unwrap()[0].id;
+    let other = f.store.create_note(project, None).unwrap();
+    let db = rusqlite::Connection::open(f._dir.path().join("notes.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE UPDATE ON note BEGIN SELECT raise(ABORT, 'диск полон'); END",
+    )
+    .unwrap();
+    f.after("a");
+    f.typed("b");
+    f.editor.open(Some(other));
+    assert_eq!(f.editor.note(), Some(f.note));
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    f.editor.open(Some(other));
+    assert_eq!(f.editor.note(), Some(other));
+    assert_eq!(f.text(), "ab\n");
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimage";
+
+/// После конфликта редактор держит копию, и картинки в ней тоже свои.
+#[gtk::test]
+fn conflict_copy_keeps_its_own_images() {
+    let f = Fixture::new("");
+    let image = f.store.add_image(f.note, "a.png", PNG).unwrap();
+    f.editor.open(None);
+    f.store.save_note(f.note, "t", &format!("a\n\n![x](attachment:{image})\n")).unwrap();
+    f.editor.open(Some(f.note));
+    f.after("a");
+    f.typed("b");
+    f.store.save_note(f.note, "t", "чужой").unwrap();
+    f.editor.flush();
+    let copy = f.editor.note().unwrap();
+    assert_ne!(copy, f.note);
+    f.after("ab");
+    f.typed("c");
+    f.editor.flush();
+    f.editor.undo();
+    f.editor.flush();
+    let text = f.store.note(copy).unwrap().unwrap().text;
+    let id = text.split("attachment:").nth(1).unwrap().split(')').next().unwrap();
+    assert_eq!(f.store.attachment(id.parse().unwrap()).unwrap().unwrap().note, copy);
+}
+
+/// Картинка загрузилась на сервер и сменила адрес: для человека ничего не изменилось.
+#[gtk::test]
+fn new_image_address_keeps_undo() {
+    let old = "attachment:0199f000-0000-7000-8000-000000000001";
+    let new = "attachment:0199f000-0000-7000-8000-000000000002";
+    let f = Fixture::new(&format!("a\n\n![x]({old})\n"));
+    f.after("a");
+    f.typed("b");
+    f.editor.flush();
+    f.store.save_note(f.note, "t", &format!("ab\n\n![x]({new})\n")).unwrap();
+    f.editor.refresh();
+    assert_eq!(f.saved(), format!("ab\n\n![x]({new})\n"));
+    f.editor.undo();
+    assert_eq!(f.saved(), format!("a\n\n![x]({new})\n"));
+}
+
+fn wait(ms: u64) {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < end {
+        gtk::glib::MainContext::default().iteration(false);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[gtk::test]
+fn remote_update_keeps_the_scroll() {
+    let text: String = (0..300).map(|i| format!("строка {i}\n\n")).collect();
+    let f = Fixture::new(&text);
+    let window = gtk::Window::builder().default_width(500).default_height(400).build();
+    window.set_child(Some(f.editor.widget()));
+    window.present();
+    wait(400);
+    let buffer = f.buffer();
+    buffer.place_cursor(&buffer.iter_at_line(150).unwrap());
+    f.editor.scroll_to_cursor();
+    wait(400);
+    let before = f.editor.top_line();
+    assert!(before > 50, "{before}");
+    f.store.save_note(f.note, "t", &format!("{text}конец\n")).unwrap();
+    f.editor.refresh();
+    wait(400);
+    assert!(f.editor.top_line().abs_diff(before) <= 1, "{before} → {}", f.editor.top_line());
+    window.destroy();
+}

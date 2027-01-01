@@ -10,8 +10,8 @@ use adw::prelude::*;
 use buffer::RichBuffer;
 use gtk::{gdk, gio, glib};
 use private_notes_core::history::History;
-use private_notes_core::markdown::{Block, parse, reconcile, render};
-use private_notes_core::store::{Error, Id, Store};
+use private_notes_core::markdown::{Block, Span, parse, reconcile, render};
+use private_notes_core::store::{Error, Id, Note, Store};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use view::RichView;
 
 const AUTOSAVE: Duration = Duration::from_secs(1);
+const SAVE_RETRY: Duration = Duration::from_secs(10);
 /// Ограничения сервера.
 const MAX_TITLE: i32 = 500;
 const MAX_TEXT: usize = 1_000_000;
@@ -270,6 +271,19 @@ impl Editor {
         self.view.grab_focus();
     }
 
+    pub fn has_focus(&self) -> bool {
+        self.root.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN)
+    }
+
+    pub fn scroll_to_cursor(&self) {
+        self.view.scroll_to_mark(&self.rich.buffer().get_insert(), 0.0, false, 0.0, 0.0);
+    }
+
+    /// Первая видимая строка.
+    pub fn top_line(&self) -> i32 {
+        self.view.line_at_y(self.view.visible_rect().y()).0.line()
+    }
+
     pub fn set_listener(&self, f: impl Fn(EditorEvent) + 'static) {
         *self.listener.borrow_mut() = Some(Box::new(f));
     }
@@ -298,16 +312,106 @@ impl Editor {
         self.toolbar.update(&self.rich);
     }
 
-    /// Показывает заметку из базы, сохранив прежнюю.
-    pub fn open(&self, id: Option<Id>) {
-        self.flush();
+    /// Перерисовывает открытую заметку, не сдвигая курсор и прокрутку.
+    fn reshow(&self, blocks: &[Block]) {
+        let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
+        let (line, y) = self.view.line_at_y(self.view.visible_rect().y());
+        let (line, shift) = (line.line(), scroll - y as f64);
+        self.show(blocks, self.rich.cursor().offset());
+        if scroll <= 0.0 {
+            return;
+        }
+        // Высоту длинного текста GTK досчитывает несколько кадров, до этого дальше
+        // посчитанного не прокрутить. scroll_to_mark не подходит: он едет к месту
+        // с начала заметки на глазах.
+        let frames = Cell::new(30);
+        self.view.add_tick_callback(move |view, _| {
+            let (Some(line), Some(a)) = (view.buffer().iter_at_line(line), view.vadjustment())
+            else {
+                return glib::ControlFlow::Break;
+            };
+            let wanted = view.line_yrange(&line).0 as f64 + shift;
+            let settled = (a.value() - wanted).abs() < 1.0;
+            a.set_value(wanted);
+            frames.set(frames.get() - 1);
+            if settled || frames.get() == 0 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    /// Запоминает заметку из базы как открытую. `shown` — что сейчас в редакторе.
+    fn adopt(&self, note: Note, shown: &[Block]) {
+        let blocks = parse(&note.text);
+        match buffer::moved_targets(shown, &blocks) {
+            Some(moved) if moved.is_empty() => {}
+            Some(moved) => self.retarget(&moved),
+            None => {
+                self.history.borrow_mut().clear();
+                self.reshow(&blocks);
+            }
+        }
+        self.update_warning(note.info.error);
+        *self.opened.borrow_mut() = Some(Opened {
+            id: note.info.id,
+            project: note.info.project,
+            category: note.info.category,
+            title: note.info.title,
+            text: note.text,
+            blocks,
+        });
+    }
+
+    /// Картинки сменили адреса: так бывает после загрузки на сервер и в копии заметки.
+    fn retarget(&self, moved: &HashMap<String, String>) {
+        self.rich.retarget(moved);
+        for snapshot in self.history.borrow_mut().iter_mut() {
+            for span in snapshot.blocks.iter_mut().flat_map(|b| &mut b.spans) {
+                if let Span::Image { target, .. } = span
+                    && let Some(new) = moved.get(target)
+                {
+                    target.clone_from(new);
+                }
+            }
+        }
+        let mut images = self.images.borrow_mut();
+        for (old, new) in moved {
+            if let Some(image) = images.get(old).cloned() {
+                images.insert(new.clone(), image);
+            }
+        }
+    }
+
+    fn set_title(&self, title: &str) {
+        if self.title.text() != title {
+            self.loading.set(true);
+            self.title.set_text(title);
+            self.loading.set(false);
+        }
+    }
+
+    /// Закрывает заметку без сохранения.
+    pub fn discard(&self) {
+        self.dirty.set(false);
+        self.open(None);
+    }
+
+    /// Показывает заметку из базы, сохранив прежнюю. `false`, если сохранить её не
+    /// удалось: тогда она остаётся в редакторе.
+    pub fn open(&self, id: Option<Id>) -> bool {
+        if !self.flush() {
+            return false;
+        }
         self.history.borrow_mut().clear();
         self.typed_at.set(None);
         self.images.borrow_mut().clear();
-        self.load(id, 0);
+        self.load(id);
+        true
     }
 
-    fn load(&self, id: Option<Id>, cursor: i32) {
+    fn load(&self, id: Option<Id>) {
         let note = id.and_then(|id| self.store.note(id).ok().flatten());
         self.root.set_visible_child_name(if note.is_some() { "note" } else { "empty" });
         let Some(note) = note else {
@@ -320,7 +424,7 @@ impl Editor {
         if self.title.text() != note.info.title {
             self.title.set_text(&note.info.title);
         }
-        self.show(&blocks, cursor);
+        self.show(&blocks, 0);
         *self.opened.borrow_mut() = Some(Opened {
             id: note.info.id,
             project: note.info.project,
@@ -413,21 +517,26 @@ impl Editor {
         }
     }
 
-    /// Сохраняет набранное сейчас же.
-    pub fn flush(&self) {
+    /// Сохраняет набранное сейчас же. `false`, если не удалось.
+    pub fn flush(&self) -> bool {
+        self.save(true)
+    }
+
+    /// `loud` — сообщить о неудаче.
+    fn save(&self, loud: bool) -> bool {
         if let Some(timer) = self.timer.take() {
             timer.remove();
         }
         if !self.dirty.replace(false) {
-            return;
+            return true;
         }
         let begin = Instant::now();
-        let Some(opened) = self.opened.take() else { return };
+        let Some(opened) = self.opened.take() else { return true };
         let title = self.title();
         let text = render(&reconcile(&opened.blocks, buffer::read(self.rich.buffer())));
         if title == opened.title && text == opened.text {
             *self.opened.borrow_mut() = Some(opened);
-            return;
+            return true;
         }
         let suffix = crate::conflict_suffix();
         let saved = self
@@ -442,64 +551,62 @@ impl Editor {
         let note = match saved.and_then(|id| self.store.note(id)) {
             Ok(Some(note)) => note,
             result => {
-                // Набранное остаётся в редакторе, следующая правка попробует снова.
+                // Набранное остаётся в редакторе.
                 *self.opened.borrow_mut() = Some(opened);
                 self.dirty.set(true);
                 let e = result.err().map_or(String::new(), |e| e.to_string());
                 let text = tr!("Could not save the note", "Не удалось сохранить заметку");
-                self.emit(EditorEvent::Message(format!("{text}: {e}")));
-                return;
+                let retry = self.with(|editor| {
+                    editor.timer.take();
+                    editor.save(false);
+                });
+                *self.timer.borrow_mut() = Some(glib::timeout_add_local_once(SAVE_RETRY, retry));
+                if loud {
+                    self.emit(EditorEvent::Message(format!("{text}: {e}")));
+                }
+                return false;
             }
         };
         let moved = (note.info.id != opened.id).then_some(note.info.id);
-        *self.opened.borrow_mut() = Some(Opened {
-            id: note.info.id,
-            project: note.info.project,
-            category: note.info.category,
-            title: note.info.title,
-            blocks: parse(&note.text),
-            text: note.text,
-        });
-        self.update_warning(note.info.error);
+        if moved.is_some() {
+            self.set_title(&note.info.title);
+        }
+        let shown = parse(&text);
+        self.adopt(note, &shown);
         self.save_time.set(begin.elapsed());
         self.emit(match moved {
             Some(id) => EditorEvent::Moved(id),
             None => EditorEvent::Saved,
         });
+        true
     }
 
     /// Вызывается, когда базу изменила синхронизация.
     pub fn refresh(&self) {
         let Some(id) = self.note() else { return };
         // Набранное сохраняется первым: при чужой правке оно уйдёт в копию.
-        self.flush();
-        if self.note() != Some(id) || self.dirty.get() {
+        if !self.flush() || self.note() != Some(id) {
             return;
         }
-        let same = match self.store.note(id) {
-            Ok(Some(note)) => {
-                let mut opened = self.opened.borrow_mut();
-                let Some(opened) = opened.as_mut() else { return };
-                opened.project = note.info.project;
-                opened.category = note.info.category;
-                let same = opened.title == note.info.title && opened.text == note.text;
-                if same {
-                    self.update_warning(note.info.error);
-                }
-                same && !self.has_new_images(&note.text)
-            }
-            Ok(None) => false,
+        let note = match self.store.note(id) {
+            Ok(Some(note)) => note,
+            Ok(None) => return self.load(None),
             Err(_) => return,
         };
-        if !same {
-            self.history.borrow_mut().clear();
-            self.load(Some(id), self.rich.cursor().offset());
+        let Some(opened) = self.opened.take() else { return };
+        if opened.title != note.info.title {
+            self.set_title(&note.info.title);
+        }
+        self.adopt(note, &opened.blocks);
+        if self.has_new_images() {
+            self.reshow(&buffer::read(self.rich.buffer()));
         }
     }
 
     /// Появились файлы картинок, вместо которых показаны заглушки.
-    fn has_new_images(&self, text: &str) -> bool {
-        if !text.contains("](attachment:") {
+    fn has_new_images(&self) -> bool {
+        let opened = self.opened.borrow();
+        if !opened.as_ref().is_some_and(|o| o.text.contains("](attachment:")) {
             return false;
         }
         let shown = self.images.borrow();

@@ -372,6 +372,34 @@ impl Store {
         Ok(())
     }
 
+    /// Возвращает удалённые здесь проект или категорию, но не их содержимое.
+    pub(crate) fn revive(&self, table: Table, id: Id) -> Result<()> {
+        self.conn
+            .execute(&format!("UPDATE {} SET deleted = 0 WHERE id = ?", table.name()), [id])?;
+        Ok(())
+    }
+
+    pub(crate) fn category_project(&self, category: Id) -> Result<Option<ServerId>> {
+        Ok(self.conn.query_row(
+            "SELECT p.server_id FROM category c JOIN project p ON p.id = c.project WHERE c.id = ?",
+            [category],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Эту версию заметки здесь не видели, либо заметку уже вернули из удалённых.
+    pub(crate) fn is_foreign(&self, note: ServerId, version: u32) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT version < ?2 OR NOT (deleted OR dirty) FROM note WHERE server_id = ?1",
+                params![note, version],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(true))
+    }
+
     /// Возвращает удалённую здесь заметку, которую изменили на сервере.
     pub(crate) fn undelete(&self, id: Id) -> Result<()> {
         self.conn.execute(

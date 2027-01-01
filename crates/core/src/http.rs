@@ -285,13 +285,15 @@ impl HttpRemote {
         HttpRemote { base, agent: agent(&lang), store: tokens, tokens: Mutex::new(current) }
     }
 
-    /// Отзывает сессию на сервере, если он доступен, и забывает токены.
+    /// Забывает токены и отзывает сессию на сервере, если он доступен.
     pub fn logout(&self) {
-        if let Some(tokens) = self.tokens.lock().unwrap().take() {
+        let tokens = self.tokens.lock().unwrap().take();
+        // Сначала хранилище: пока сервер отвечает, в него могут войти заново.
+        self.store.clear();
+        if let Some(tokens) = tokens {
             let body = json!({"refresh": tokens.refresh});
             let _ = self.send("POST", "/auth/logout", &Payload::Json(&body), Some(&tokens.access));
         }
-        self.store.clear();
     }
 
     fn send(

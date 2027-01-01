@@ -483,3 +483,58 @@ fn editor_save_after_image_upload_is_not_a_conflict() {
     assert_eq!(device.notes().len(), 1);
     assert!(!device.notes()[0].1.contains(&image.to_string()));
 }
+
+/// Каскадное удаление на сервере не должно уносить то, чего здесь ещё не видели.
+#[test]
+fn deleted_category_returns_with_foreign_changes() {
+    let remote = FakeRemote::new();
+    let project = remote.add_project("Дом");
+    let category = remote.add_category(project, None, "Кухня");
+    let nested = remote.add_category(project, Some(category), "Техника");
+    let empty = remote.add_category(project, Some(category), "Пустая");
+    let edited = remote.add_note(project, Some(nested), "a", "старый");
+    remote.add_note(project, Some(category), "b", "не тронута");
+    let device = Device::new();
+    device.sync(&remote);
+    let id = |name: &str| {
+        let list = device.store.categories(device.project()).unwrap();
+        list.iter().find(|c| c.name == name).unwrap().id
+    };
+    device.store.delete_category(id("Кухня")).unwrap();
+    remote.edit_note(edited, "a", "новый");
+    remote.add_note(project, Some(nested), "c", "создана там");
+    device.sync(&remote);
+    device.sync(&remote);
+    assert_eq!(device.notes(), [pair("a", "новый"), pair("c", "создана там")]);
+    assert_eq!(remote.all_notes().len(), 2);
+    assert!(remote.all_categories().iter().all(|c| c.id != empty));
+    id("Техника");
+    assert_eq!(device.store.pending().unwrap().count, 0);
+}
+
+#[test]
+fn deleted_project_returns_with_foreign_changes() {
+    let (device, remote, server, _) = shared();
+    let project = remote.all_projects()[0].id;
+    remote.add_note(project, None, "не тронута", "x");
+    device.sync(&remote);
+    device.store.delete_project(device.project()).unwrap();
+    remote.edit_note(server, "t", "новый");
+    device.sync(&remote);
+    device.sync(&remote);
+    assert_eq!(device.notes(), [pair("t", "новый")]);
+    assert_eq!(remote.all_notes().len(), 1);
+}
+
+#[test]
+fn portal_page_instead_of_image_is_temporary() {
+    let (_, remote, server, _) = shared();
+    let image = remote.upload(server, "a.png", PNG).unwrap();
+    remote.set_file(&image.url, b"\n<!DOCTYPE html><html>Wi-Fi</html>");
+    let device = Device::new();
+    device.sync(&remote);
+    remote.set_file(&image.url, PNG);
+    device.sync(&remote);
+    let file = device.path.join("files").join(image.id.to_string());
+    assert_eq!(std::fs::read(file).unwrap(), PNG);
+}
