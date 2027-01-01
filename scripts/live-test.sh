@@ -3,7 +3,7 @@
 # Использование: scripts/live-test.sh ПУТЬ_К_РЕПОЗИТОРИЮ_СЕРВЕРА
 # Образ сервера должен быть уже собран. Другие контейнеры не затрагиваются.
 set -euo pipefail
-server=$(realpath "${1:?укажите путь к private-notes-server}")
+server=$(realpath "${1:?укажите путь к репозиторию сервера}")
 cd "$(dirname "$0")/.."
 project=pn-client-test
 port=${PN_TEST_PORT:-18080}

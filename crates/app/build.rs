@@ -3,11 +3,12 @@
 use std::process::Command;
 
 fn main() {
-    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data");
+    // Не env!: он запомнил бы прежний путь, если папку проекта переименуют.
+    let data = format!("{}/../../data", std::env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo::rerun-if-changed={data}");
     let target = format!("{}/app.gresource", std::env::var("OUT_DIR").unwrap());
     let status = Command::new("glib-compile-resources")
-        .args(["--sourcedir", data, "--target", &target])
+        .args(["--sourcedir", &data, "--target", &target])
         .arg(format!("{data}/resources.gresource.xml"))
         .status()
         .expect("нужен glib-compile-resources из glib2-devel");

@@ -77,6 +77,7 @@ pub struct NoteFields {
 /// Только то, что изменилось: одно закрепление не меняет на сервере дату заметки.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct NotePatch {
+    pub project: Option<ServerId>,
     /// `Some(None)`: вынести из категории.
     pub category: Option<Option<ServerId>>,
     pub title: Option<String>,

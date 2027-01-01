@@ -114,6 +114,10 @@ fn note_json(id: &str) -> Value {
         "updated_by": null})
 }
 
+fn user(email: &str, password: &str) -> Credentials {
+    Credentials { email: email.into(), password: password.into(), ..Credentials::default() }
+}
+
 const A: &str = "0199f000-0000-7000-8000-000000000001";
 const B: &str = "0199f000-0000-7000-8000-000000000002";
 const C: &str = "0199f000-0000-7000-8000-000000000003";
@@ -165,12 +169,12 @@ fn login_returns_session() {
         _ => html(404),
     });
     let (base, session) =
-        login(&format!("{}/config/", site.base), "me@example.com", "pass", "ru").unwrap();
+        login(&format!("{}/config/", site.base), &user("me@example.com", "pass"), "ru").unwrap();
     assert_eq!(base, site.base);
     assert_eq!(session.user_id.to_string(), A);
     assert_eq!(session.tokens.refresh, "r");
     let body: Value = serde_json::from_slice(&site.calls.lock().unwrap()[1].body).unwrap();
-    assert_eq!(body, json!({"email": "me@example.com", "password": "pass"}));
+    assert_eq!(body, json!({"email": "me@example.com", "password": "pass", "client": CLIENT}));
 }
 
 #[test]
@@ -180,14 +184,14 @@ fn login_errors() {
         _ => reply(401, json!({"code": "invalid_credentials", "detail": "Неверно", "fields": {}})),
     });
     assert!(matches!(
-        login(&wrong.base, "a", "b", "ru"),
+        login(&wrong.base, &user("a", "b"), "ru"),
         Err(LoginError::Rejected { code, detail }) if code == "invalid_credentials" && detail == "Неверно"
     ));
     let other = site(|_, _| html(200));
-    assert!(matches!(login(&other.base, "a", "b", "ru"), Err(LoginError::NotAServer)));
+    assert!(matches!(login(&other.base, &user("a", "b"), "ru"), Err(LoginError::NotAServer)));
     // Пароль чужому сайту не отправлен.
     assert!(other.calls.lock().unwrap().iter().all(|c| c.method == "GET"));
-    assert!(matches!(login("http://127.0.0.1:1", "a", "b", "ru"), Err(LoginError::Offline)));
+    assert!(matches!(login("http://127.0.0.1:1", &user("a", "b"), "ru"), Err(LoginError::Offline)));
 }
 
 #[test]
@@ -201,7 +205,7 @@ fn password_goes_to_the_redirect_target() {
     let front = site(move |call, _| {
         Reply(301, String::new(), vec![("Location", format!("{to}{}", call.url))])
     });
-    let (base, _) = login(&front.base, "a", "secret", "ru").unwrap();
+    let (base, _) = login(&front.base, &user("a", "secret"), "ru").unwrap();
     assert_eq!(base, target.base);
     assert!(front.calls.lock().unwrap().iter().all(|c| c.method == "GET"));
 }
@@ -392,4 +396,140 @@ fn note_patch_has_only_changes() {
     let body = |i: usize| serde_json::from_slice::<Value>(&calls[i].body).unwrap();
     assert_eq!(body(0), json!({"version": 3, "pinned": true}));
     assert_eq!(body(1), json!({"version": 4, "category": null}));
+}
+
+/// Код уходит только когда его ввели, восстановление — отдельный метод.
+#[test]
+fn login_with_a_code_and_restoring() {
+    let site = site(|call, _| match call.url.as_str() {
+        "/api/v1/status" => reply(200, json!({"setup_complete": true})),
+        "/api/v1/auth/login" => {
+            reply(403, json!({"code": "two_factor_required", "detail": "Код", "fields": {}}))
+        }
+        _ => reply(200, json!({"access": "a", "refresh": "r", "user": {"id": A, "email": "e"}})),
+    });
+    let plain = user("a", "b");
+    assert!(matches!(
+        login(&site.base, &plain, "ru"),
+        Err(LoginError::Rejected { code, .. }) if code == "two_factor_required"
+    ));
+    let code = Credentials { code: " 123 456 ".into(), restore: true, ..plain };
+    login(&site.base, &code, "ru").unwrap();
+    let calls = site.calls.lock().unwrap();
+    let last = calls.last().unwrap();
+    assert!(last.is("POST", "/api/v1/auth/restore"));
+    let body: Value = serde_json::from_slice(&last.body).unwrap();
+    assert_eq!(body, json!({"email": "a", "password": "b", "code": "123 456", "client": CLIENT}));
+}
+
+#[test]
+fn share_links() {
+    let site = site(|call, _| {
+        let share = json!({"id": B, "url": "https://n/s/x", "has_password": true,
+            "created_at": "2027-01-01T00:00:00Z"});
+        match call.method.as_str() {
+            "GET" => reply(200, json!([share])),
+            "POST" => reply(201, share),
+            _ => Reply(204, String::new(), vec![]),
+        }
+    });
+    let (remote, _) = remote(&site);
+    let note = A.parse().unwrap();
+    let all = remote.shares(note).unwrap();
+    assert_eq!((all[0].url.as_str(), all[0].has_password), ("https://n/s/x", true));
+    remote.create_share(note, "").unwrap();
+    remote.create_share(note, "секрет").unwrap();
+    remote.delete_share(all[0].id).unwrap();
+    let calls = site.calls.lock().unwrap();
+    let body = |i: usize| serde_json::from_slice::<Value>(&calls[i].body).unwrap();
+    assert!(calls[0].is("GET", &format!("/api/v1/notes/{A}/shares")));
+    assert_eq!(body(1), json!({"password": null}));
+    assert_eq!(body(2), json!({"password": "секрет"}));
+    assert!(calls[3].is("DELETE", &format!("/api/v1/shares/{B}")));
+}
+
+#[test]
+fn files_of_a_note() {
+    let site = site(|call, _| match call.method.as_str() {
+        "GET" => reply(
+            200,
+            json!({"id": B, "filename": "a.pdf", "content_type": "application/pdf", "size": 3,
+            "is_image": false, "url": "/api/v1/files/x"}),
+        ),
+        _ => Reply(204, String::new(), vec![]),
+    });
+    let (remote, _) = remote(&site);
+    let id = B.parse().unwrap();
+    assert_eq!(remote.attachment(id).unwrap().filename, "a.pdf");
+    remote.delete_attachment(id).unwrap();
+    let calls = site.calls.lock().unwrap();
+    assert!(calls[1].is("DELETE", &format!("/api/v1/attachments/{B}")));
+}
+
+#[test]
+fn account_requests() {
+    let site = site(|call, _| match (call.method.as_str(), call.url.as_str()) {
+        ("GET", "/api/v1/me") => {
+            reply(200, json!({"email": "e", "two_factor_enabled": true, "recovery_codes_left": 7}))
+        }
+        ("GET", _) => reply(
+            200,
+            json!([{"id": B, "client": "Firefox", "ip": null, "is_current": false,
+                "last_seen_at": "2027-01-01T00:00:00Z"}]),
+        ),
+        ("POST", "/api/v1/me/2fa/setup") => reply(200, json!({"secret": "S", "otpauth_url": "o"})),
+        ("POST", "/api/v1/me/2fa/enable" | "/api/v1/me/2fa/recovery-codes") => {
+            reply(200, json!({"recovery_codes": ["a", "b"]}))
+        }
+        _ => Reply(204, String::new(), vec![]),
+    });
+    let (remote, _) = remote(&site);
+    let me = remote.me().unwrap();
+    assert!(me.two_factor_enabled && me.recovery_codes_left == 7);
+    let sessions = remote.sessions().unwrap();
+    assert_eq!((sessions[0].client.as_str(), &sessions[0].ip), ("Firefox", &None));
+    remote.close_session(sessions[0].id).unwrap();
+    remote.close_other_sessions().unwrap();
+    remote.change_password("old", "new").unwrap();
+    assert_eq!(remote.setup_two_factor().unwrap().secret, "S");
+    assert_eq!(remote.enable_two_factor("p", "1").unwrap(), ["a", "b"]);
+    assert_eq!(remote.renew_recovery_codes("p", "2").unwrap().len(), 2);
+    remote.disable_two_factor("p", "3").unwrap();
+    let calls = site.calls.lock().unwrap();
+    let body = |i: usize| serde_json::from_slice::<Value>(&calls[i].body).unwrap();
+    assert!(calls[2].is("DELETE", &format!("/api/v1/me/sessions/{B}")));
+    assert!(calls[3].is("DELETE", "/api/v1/me/sessions"));
+    assert_eq!(
+        body(4),
+        json!({"old_password": "old", "password": "new", "password_confirm": "new"})
+    );
+    assert_eq!(body(6), json!({"password": "p", "code": "1"}));
+    assert!(calls[8].is("POST", "/api/v1/me/2fa/disable"));
+}
+
+/// Окно и синхронизация пользуются одной сессией: refresh одноразовый.
+#[test]
+fn clones_share_the_session() {
+    let site = site(refreshing);
+    let (remote, _) = remote(&site);
+    let other = remote.clone();
+    remote.projects().unwrap();
+    other.projects().unwrap();
+    let calls = site.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|c| c.url.ends_with("/refresh")).count(), 1);
+}
+
+#[test]
+fn moving_to_a_project_sends_both_places() {
+    let site = site(|_, _| reply(404, json!({"code": "not_found", "detail": "", "fields": {}})));
+    let (remote, _) = remote(&site);
+    let patch = NotePatch {
+        project: Some(B.parse().unwrap()),
+        category: Some(None),
+        ..NotePatch::default()
+    };
+    let _ = remote.update_note(A.parse().unwrap(), 3, &patch);
+    let calls = site.calls.lock().unwrap();
+    let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert_eq!(body, json!({"version": 3, "project": B, "category": null}));
 }

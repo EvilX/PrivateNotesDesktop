@@ -3,7 +3,7 @@
 %global app_id io.github.evilx.PrivateNotes
 
 Name:           private-notes
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Notes on your own server, available offline
 License:        Apache-2.0
@@ -61,5 +61,10 @@ cargo test --release --offline --locked -p private-notes-core
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Fri Jan 01 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 0.2.0-1
+- Two-factor login, sessions and password change
+- Search, public links, files and moving notes between projects
+- Project colors, a menu on note cards, 12- and 24-hour time
+
 * Fri Jan 01 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 0.1.0-1
 - First release

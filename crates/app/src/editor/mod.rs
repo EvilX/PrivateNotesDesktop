@@ -10,7 +10,7 @@ use adw::prelude::*;
 use buffer::RichBuffer;
 use gtk::{gdk, gio, glib};
 use private_notes_core::history::History;
-use private_notes_core::markdown::{Block, Span, parse, reconcile, render};
+use private_notes_core::markdown::{Block, Kind, Span, Style, parse, reconcile, render};
 use private_notes_core::store::{Error, Id, Note, Store};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -31,6 +31,10 @@ pub enum EditorEvent {
     /// Правка попала в другую заметку: исходную изменили или удалили.
     Moved(Id),
     Message(String),
+    /// Показать файлы заметки.
+    Files,
+    /// Открыть файл, на который ссылается текст.
+    OpenFile(Id),
 }
 
 struct Snapshot {
@@ -655,6 +659,10 @@ impl Editor {
         else {
             return false;
         };
+        if let Some(id) = url.strip_prefix("attachment:").and_then(|id| id.parse().ok()) {
+            self.emit(EditorEvent::OpenFile(id));
+            return true;
+        }
         let lower = url.to_lowercase();
         if !["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
             self.emit(EditorEvent::Message(
@@ -733,6 +741,32 @@ impl Editor {
             self.emit(EditorEvent::Message(
                 tr!("Could not insert the image", "Не удалось вставить картинку").into(),
             ));
+        }
+    }
+
+    pub(crate) fn show_files(&self) {
+        self.emit(EditorEvent::Files);
+    }
+
+    /// Вставляет файл с сервера: картинку, если она уже есть в базе, иначе ссылку.
+    pub fn insert_file(&self, id: Id, filename: &str) {
+        let target = format!("attachment:{id}");
+        if let Some(image) = self.image(&target) {
+            self.rich.insert_image(filename, &target, image);
+        } else {
+            let style = Style { link: Some(target), ..Style::default() };
+            let spans = vec![Span::Text { text: filename.into(), style }];
+            let block = Block { kind: Kind::Paragraph, spans, source: None };
+            self.rich.insert_blocks(&[block], &|_| None);
+        }
+        self.view.grab_focus();
+    }
+
+    /// Файла больше нет: картинка в тексте становится заглушкой.
+    pub fn forget_file(&self, id: Id) {
+        let target = format!("attachment:{id}");
+        if self.images.borrow_mut().remove(&target).is_some() {
+            self.reshow(&buffer::read(self.rich.buffer()));
         }
     }
 

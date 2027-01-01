@@ -383,3 +383,87 @@ fn notes_are_ordered_from_the_menu() {
     assert_eq!(f.window.editor().note(), opened);
     window.close();
 }
+
+fn shown(f: &Fixture, text: &str) -> bool {
+    let mut all = Vec::new();
+    f.application.windows().iter().for_each(|w| labels(w.upcast_ref(), &mut all));
+    all.iter().any(|label| label.contains(text))
+}
+
+/// Поиск идёт по всем проектам и не закрывает открытую заметку.
+#[gtk::test]
+fn search_finds_notes_of_other_projects() {
+    let mut f = start("Search", |store| {
+        for (project, title) in [("Дом", "Плита"), ("Работа", "Отчёт")] {
+            let project = store.create_project(project).unwrap();
+            let id = store.create_note(project, None).unwrap();
+            store.save_note(id, title, "x\n").unwrap();
+        }
+    });
+    f.silent.take();
+    let window = f.application.windows()[0].clone();
+    let opened = f.window.editor().note();
+    let entry = find::<gtk::SearchEntry>(window.upcast_ref()).unwrap();
+    entry.set_text("отчет");
+    assert!(wait(Duration::from_secs(3), || shown(&f, "Search Results") && shown(&f, "Отчёт")));
+    assert!(shown(&f, "· Работа"));
+    assert_eq!(f.window.editor().note(), opened);
+
+    let list = find::<gtk::ListView>(window.upcast_ref()).unwrap();
+    list.model().and_downcast::<gtk::SingleSelection>().unwrap().set_selected(0);
+    assert!(wait(Duration::from_secs(3), || f.window.editor().title() == "Отчёт"));
+    let tab = by_tip(window.upcast_ref(), "Работа").unwrap().downcast::<gtk::ToggleButton>();
+    wait(Duration::from_millis(300), || false);
+    assert!(
+        tab.unwrap().is_active() || {
+            let tab = by_tip(window.upcast_ref(), "Работа").unwrap();
+            tab.downcast::<gtk::ToggleButton>().unwrap().is_active()
+        }
+    );
+
+    entry.set_text("нет такого");
+    assert!(wait(Duration::from_secs(3), || shown(&f, "Nothing found")));
+    entry.set_text("");
+    assert!(wait(Duration::from_secs(3), || !shown(&f, "Search Results")));
+    assert_eq!(f.window.editor().title(), "Отчёт");
+    window.close();
+}
+
+/// Действия с заметкой есть на самой карточке.
+#[gtk::test]
+fn card_has_a_menu() {
+    let mut f = start("Card", |store| {
+        let project = store.create_project("Дом").unwrap();
+        let id = store.create_note(project, None).unwrap();
+        store.save_note(id, "a", "x\n").unwrap();
+    });
+    f.silent.take();
+    let window = f.application.windows()[0].clone();
+    let button = by_tip(window.upcast_ref(), "Note Actions").unwrap();
+    button.downcast_ref::<gtk::Button>().unwrap().emit_clicked();
+    wait(Duration::from_millis(300), || false);
+    let popover = find::<gtk::PopoverMenu>(&button).expect("меню");
+    let model = popover.menu_model().unwrap();
+    let names: Vec<String> = (0..model.n_items())
+        .map(|i| model.item_attribute_value(i, "label", None).unwrap().get().unwrap())
+        .collect();
+    assert_eq!(names, ["Pin", "Public Links…", "Files…", "Move to…", "Delete…"]);
+    popover.popdown();
+    wait(Duration::from_millis(300), || false);
+    window.close();
+}
+
+/// Заметка, которой ещё нет на сервере: ссылку на неё не создать.
+#[gtk::test]
+fn links_need_the_note_on_the_server() {
+    let f = start("Unsent", |store| {
+        let project = store.create_project("Дом").unwrap();
+        store.create_note(project, None).unwrap();
+    });
+    let note = f.window.editor().note().unwrap();
+    f.window.share(note);
+    let told = || shown(&f, "not on the server yet");
+    // Сообщения идут по очереди, первым — о недоступном хранилище ключей.
+    assert!(wait(Duration::from_secs(12), told));
+    f.application.windows()[0].close();
+}

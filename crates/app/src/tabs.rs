@@ -41,10 +41,11 @@ pub fn short_name(name: &str) -> String {
 }
 
 /// Цветная метка проекта, как в веб-клиенте.
-fn color_dot(color: gdk::RGBA) -> gtk::DrawingArea {
+pub fn color_dot(color: gdk::RGBA, size: i32) -> gtk::DrawingArea {
     let dot = gtk::DrawingArea::builder()
-        .content_width(10)
-        .content_height(10)
+        .content_width(size)
+        .content_height(size)
+        .halign(gtk::Align::Center)
         .valign(gtk::Align::Center)
         .build();
     dot.set_draw_func(move |_, cairo, width, height| {
@@ -159,7 +160,7 @@ impl Tabs {
         for project in projects {
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             if let Ok(color) = gdk::RGBA::parse(&project.color) {
-                content.append(&color_dot(color));
+                content.append(&color_dot(color, 10));
             }
             content.append(&gtk::Label::new(Some(&short_name(&project.name))));
             let id = project.id;

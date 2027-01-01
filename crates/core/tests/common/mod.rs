@@ -176,6 +176,14 @@ impl FakeRemote {
         note.info.updated_at = now;
     }
 
+    /// Перенос с другого устройства.
+    pub fn move_note(&self, id: ServerId, project: ServerId, category: Option<ServerId>) {
+        let mut state = self.0.lock().unwrap();
+        let note = state.notes.iter_mut().find(|n| n.info.id == id).unwrap();
+        (note.info.project, note.info.category) = (project, category);
+        note.info.version += 1;
+    }
+
     /// Закрепление, которое не увеличило версию: так выглядит база до обновления.
     pub fn pin_note(&self, id: ServerId, pinned: bool) {
         let mut state = self.0.lock().unwrap();
@@ -234,6 +242,7 @@ impl Remote for FakeRemote {
     fn create_project(&self, p: &Project) -> Result<RProject, RemoteError> {
         self.call("create_project")?;
         let id = self.add_project(&p.name);
+        self.0.lock().unwrap().projects.last_mut().unwrap().color = p.color.clone();
         Ok(self.all_projects().into_iter().find(|p| p.id == id).unwrap())
     }
 
@@ -243,6 +252,7 @@ impl Remote for FakeRemote {
         let project =
             state.projects.iter_mut().find(|x| x.id == id).ok_or(RemoteError::NotFound)?;
         project.name = p.name.clone();
+        project.color = p.color.clone();
         project.sort = p.sort.or(project.sort);
         Ok(())
     }
@@ -378,8 +388,12 @@ impl Remote for FakeRemote {
         let mut state = self.0.lock().unwrap();
         let old = state.notes.iter().find(|n| n.info.id == id).ok_or(RemoteError::NotFound)?;
         let fields = NoteFields {
-            project: old.info.project,
-            category: changes.category.unwrap_or(old.info.category),
+            project: changes.project.unwrap_or(old.info.project),
+            // При переносе в другой проект прежняя категория не действует.
+            category: changes.category.unwrap_or(match changes.project {
+                Some(project) if project != old.info.project => None,
+                _ => old.info.category,
+            }),
             title: changes.title.as_deref().unwrap_or(&old.info.title).trim().into(),
             text: changes.text.as_ref().unwrap_or(&old.text).clone(),
             pinned: changes.pinned.unwrap_or(old.info.pinned),
@@ -395,7 +409,7 @@ impl Remote for FakeRemote {
         if *changes != (NotePatch { pinned: changes.pinned, ..NotePatch::default() }) {
             note.info.updated_at = now;
         }
-        note.info.category = fields.category;
+        (note.info.project, note.info.category) = (fields.project, fields.category);
         note.info.title = fields.title;
         note.info.pinned = fields.pinned;
         note.text = fields.text;

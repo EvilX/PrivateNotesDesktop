@@ -3,20 +3,23 @@
 use crate::categories::column_header;
 use crate::dialogs::{MenuItem, on_context_menu, popup_menu};
 use crate::dragging::{self, Item};
-use crate::{config, tr};
+use crate::{config, dates, tr};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use private_notes_core::store::{Id, NoteInfo, NoteOrder};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 pub enum NoteAction {
     Select(Id),
     New,
     Pin(Id, bool),
+    Share(Id),
+    Files(Id),
     Move(Id),
     Delete(Id),
-    /// Выбран другой порядок.
+    /// Выбран другой порядок или изменился запрос поиска.
     Reorder,
     SettingsNotSaved(glib::Error),
 }
@@ -31,6 +34,12 @@ pub struct Notes {
     stack: gtk::Stack,
     model: gio::ListStore,
     selection: gtk::SingleSelection,
+    title: gtk::Label,
+    sort: gtk::MenuButton,
+    search: gtk::SearchEntry,
+    empty: gtk::Label,
+    /// Названия проектов. Есть, пока показаны результаты поиска.
+    projects: RefCell<Option<HashMap<Id, String>>>,
     items: RefCell<Vec<NoteInfo>>,
     order: Cell<NoteOrder>,
     updating: Cell<bool>,
@@ -50,19 +59,6 @@ pub fn restore_selection(old: &[Id], selected: Option<Id>, new: &[Id]) -> Option
     after.chain(before).find(|id| new.contains(id)).copied()
 }
 
-fn date_text(iso: &str) -> String {
-    let now = glib::DateTime::now_local();
-    let Ok(date) = glib::DateTime::from_iso8601(iso, None).and_then(|d| d.to_local()) else {
-        return String::new();
-    };
-    let format = match now {
-        Ok(now) if now.ymd() == date.ymd() => "%H:%M",
-        Ok(now) if now.year() == date.year() => "%-d %b",
-        _ => "%x",
-    };
-    date.format(format).map(Into::into).unwrap_or_default()
-}
-
 impl Notes {
     pub fn new(listener: impl Fn(NoteAction) + 'static) -> Rc<Self> {
         let model = gio::ListStore::new::<glib::BoxedAnyObject>();
@@ -73,29 +69,53 @@ impl Notes {
             .build();
         let saved = config::get(KEY);
         let saved = ORDERS.iter().find(|(name, _)| Some(*name) == saved.as_deref());
+        let adder: Rc<RefCell<Weak<Notes>>> = Rc::default();
+        let weak = adder.clone();
+        let header = column_header(
+            tr!("Notes", "Заметки"),
+            tr!("New Note (Ctrl+N)", "Новая заметка (Ctrl+N)"),
+            move || {
+                if let Some(notes) = weak.borrow().upgrade() {
+                    (notes.listener)(NoteAction::New);
+                }
+            },
+        );
+        let title = header.first_child().and_downcast::<gtk::Label>().unwrap();
         let notes = Rc::new_cyclic(|this: &Weak<Notes>| Notes {
             root: gtk::Box::new(gtk::Orientation::Vertical, 0),
             stack: gtk::Stack::new(),
             model,
             selection,
+            title,
+            sort: gtk::MenuButton::new(),
+            search: gtk::SearchEntry::builder()
+                .placeholder_text(tr!("Search All Notes", "Поиск по всем заметкам"))
+                .tooltip_text(tr!("Search (Ctrl+F)", "Поиск (Ctrl+F)"))
+                .search_delay(300)
+                .margin_start(12)
+                .margin_end(12)
+                .margin_bottom(6)
+                .build(),
+            empty: gtk::Label::builder().wrap(true).css_classes(["dim-label"]).build(),
+            projects: RefCell::default(),
             items: RefCell::default(),
             order: Cell::new(saved.map_or(NoteOrder::default(), |(_, order)| *order)),
             updating: Cell::new(false),
             listener: Box::new(listener),
             this: this.clone(),
         });
-        let this = notes.this.clone();
-        let header = column_header(
-            tr!("Notes", "Заметки"),
-            tr!("New Note (Ctrl+N)", "Новая заметка (Ctrl+N)"),
-            move || {
-                if let Some(notes) = this.upgrade() {
-                    (notes.listener)(NoteAction::New);
-                }
-            },
-        );
-        header.insert_child_after(&notes.order_button(), header.first_child().as_ref());
+        *adder.borrow_mut() = notes.this.clone();
+        notes.set_up_order_button();
+        header.insert_child_after(&notes.sort, header.first_child().as_ref());
         notes.root.append(&header);
+        notes.root.append(&notes.search);
+        let this = notes.this.clone();
+        notes.search.connect_search_changed(move |_| {
+            if let Some(notes) = this.upgrade() {
+                (notes.listener)(NoteAction::Reorder);
+            }
+        });
+        notes.search.connect_stop_search(|search| search.set_text(""));
 
         let factory = gtk::SignalListItemFactory::new();
         let this = notes.this.clone();
@@ -103,15 +123,21 @@ impl Notes {
             let item = item.downcast_ref::<gtk::ListItem>().unwrap();
             let title =
                 gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
-            let date =
-                gtk::Label::builder().xalign(0.0).css_classes(["caption", "dim-label"]).build();
+            let date = gtk::Label::builder()
+                .xalign(0.0)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .css_classes(["caption", "dim-label"])
+                .build();
             let error = gtk::Image::builder()
                 .icon_name("dialog-warning-symbolic")
                 .css_classes(["error"])
                 .build();
             let pin = gtk::Image::builder()
                 .icon_name("view-pin-symbolic")
-                .pixel_size(14)
+                .pixel_size(11)
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Start)
+                .can_target(false)
                 .css_classes(["dim-label"])
                 .tooltip_text(tr!("Pinned", "Закреплена"))
                 .build();
@@ -123,8 +149,23 @@ impl Notes {
             row.set_margin_top(4);
             row.set_margin_bottom(4);
             row.append(&text);
-            row.append(&pin);
+            let button = gtk::Button::builder()
+                .icon_name("view-more-symbolic")
+                .tooltip_text(tr!("Note Actions", "Действия с заметкой"))
+                .valign(gtk::Align::End)
+                .focus_on_click(false)
+                .css_classes(["flat", "note-actions"])
+                .build();
+            button.update_property(&[gtk::accessible::Property::Label(tr!(
+                "Note Actions",
+                "Действия с заметкой"
+            ))]);
+            // Булавка над точками. Кнопка внизу, чтобы они не задевали друг друга, и стоит
+            // на одном месте у всех заметок.
+            let side = gtk::Overlay::builder().child(&button).build();
+            side.add_overlay(&pin);
             row.append(&error);
+            row.append(&side);
             item.set_child(Some(&row));
             let dragged = item.downgrade();
             dragging::source(&row, move || {
@@ -134,14 +175,20 @@ impl Notes {
                 Some(Item::Note(info.id, info.category))
             });
             let (this, item) = (this.clone(), item.downgrade());
-            let weak = row.downgrade();
-            on_context_menu(&row, move |at| {
+            let open = move |parent: &gtk::Widget, at| {
                 let info = item.upgrade().and_then(|i| i.item());
                 let info = info.and_downcast::<glib::BoxedAnyObject>();
-                if let (Some(notes), Some(row), Some(info)) = (this.upgrade(), weak.upgrade(), info)
-                {
+                if let (Some(notes), Some(info)) = (this.upgrade(), info) {
                     let id = info.borrow::<NoteInfo>().id;
-                    popup_menu(&row, at, notes.menu(id));
+                    popup_menu(parent, at, notes.menu(id));
+                }
+            };
+            let by_button = open.clone();
+            button.connect_clicked(move |button| by_button(button.upcast_ref(), None));
+            let weak = row.downgrade();
+            on_context_menu(&row, move |at| {
+                if let Some(row) = weak.upgrade() {
+                    open(row.upcast_ref(), at);
                 }
             });
         });
@@ -154,16 +201,23 @@ impl Notes {
             let text = row.first_child().unwrap();
             let title = text.first_child().and_downcast::<gtk::Label>().unwrap();
             let date = text.last_child().and_downcast::<gtk::Label>().unwrap();
-            let error = row.last_child().unwrap();
+            let error = text.next_sibling().unwrap();
+            let pin = row.last_child().unwrap().last_child().unwrap();
             let empty = info.title.trim().is_empty();
             title.set_label(if empty {
                 tr!("Untitled", "Без названия")
             } else {
                 &info.title
             });
-            let created = this.upgrade().is_some_and(|n| n.order.get() == NoteOrder::Created);
-            date.set_label(&date_text(if created { &info.created_at } else { &info.updated_at }));
-            text.next_sibling().unwrap().set_visible(info.pinned);
+            let Some(notes) = this.upgrade() else { return };
+            let projects = notes.projects.borrow();
+            let created = notes.order.get() == NoteOrder::Created && projects.is_none();
+            let when = dates::short(if created { &info.created_at } else { &info.updated_at });
+            date.set_label(&match projects.as_ref().and_then(|p| p.get(&info.project)) {
+                Some(project) => format!("{when} · {project}"),
+                None => when,
+            });
+            pin.set_visible(info.pinned);
             error.set_visible(info.error.is_some());
             error.set_tooltip_text(info.error.as_deref());
         });
@@ -190,12 +244,7 @@ impl Notes {
             .child(&list)
             .build();
         notes.stack.add_named(&scroll, Some("list"));
-        let empty = gtk::Label::builder()
-            .label(tr!("No notes here yet", "Здесь пока нет заметок"))
-            .wrap(true)
-            .css_classes(["dim-label"])
-            .build();
-        notes.stack.add_named(&empty, Some("empty"));
+        notes.stack.add_named(&notes.empty, Some("empty"));
         notes.root.append(&notes.stack);
 
         let this = notes.this.clone();
@@ -242,6 +291,8 @@ impl Notes {
             } else {
                 item(tr!("Pin", "Закрепить"), |id| NoteAction::Pin(id, true))
             },
+            item(tr!("Public Links…", "Публичные ссылки…"), NoteAction::Share),
+            item(tr!("Files…", "Файлы…"), NoteAction::Files),
             item(tr!("Move to…", "Переместить в…"), NoteAction::Move),
             item(tr!("Delete…", "Удалить…"), NoteAction::Delete),
         ]
@@ -251,7 +302,29 @@ impl Notes {
         self.order.get()
     }
 
-    fn order_button(&self) -> gtk::MenuButton {
+    /// Что ищут. Пусто, если список обычный.
+    pub fn query(&self) -> String {
+        self.search.text().trim().to_owned()
+    }
+
+    pub fn clear_search(&self) {
+        self.search.set_text("");
+    }
+
+    pub fn focus_search(&self) {
+        self.search.grab_focus();
+        self.search.select_region(0, -1);
+    }
+
+    /// Строки построятся заново, даже если заметки прежние.
+    pub fn redraw(&self) {
+        self.updating.set(true);
+        self.items.borrow_mut().clear();
+        self.model.remove_all();
+        self.updating.set(false);
+    }
+
+    fn set_up_order_button(&self) {
         let name = |order| ORDERS.iter().find(|(_, o)| *o == order).map_or("", |(name, _)| name);
         let action = gio::SimpleAction::new_stateful(
             "order",
@@ -271,10 +344,7 @@ impl Notes {
                 (notes.listener)(NoteAction::SettingsNotSaved(e));
             }
             // Даты в строках меняются, даже если порядок остался прежним.
-            notes.updating.set(true);
-            notes.items.borrow_mut().clear();
-            notes.model.remove_all();
-            notes.updating.set(false);
+            notes.redraw();
             (notes.listener)(NoteAction::Reorder);
         });
         let actions = gio::SimpleActionGroup::new();
@@ -288,15 +358,13 @@ impl Notes {
             menu.append(Some(label), Some(&format!("notes.order::{name}")));
         }
         let tip = tr!("Sort Notes", "Порядок заметок");
-        let button = gtk::MenuButton::builder()
-            .icon_name("view-sort-descending-symbolic")
-            .menu_model(&menu)
-            .tooltip_text(tip)
-            .css_classes(["flat"])
-            .build();
+        let button = &self.sort;
+        button.set_icon_name("view-sort-descending-symbolic");
+        button.set_menu_model(Some(&menu));
+        button.set_tooltip_text(Some(tip));
+        button.add_css_class("flat");
         button.update_property(&[gtk::accessible::Property::Label(tip)]);
         button.insert_action_group("notes", Some(&actions));
-        button
     }
 
     /// Выделяет заметку, не сообщая об этом как о выборе.
@@ -307,7 +375,29 @@ impl Notes {
         self.updating.set(false);
     }
 
-    pub fn show(&self, new: Vec<NoteInfo>, selected: Option<Id>) {
+    /// `found` — названия проектов, если это результаты поиска.
+    pub fn show(
+        &self,
+        new: Vec<NoteInfo>,
+        selected: Option<Id>,
+        found: Option<HashMap<Id, String>>,
+    ) {
+        if *self.projects.borrow() != found {
+            self.redraw();
+        }
+        let searching = found.is_some();
+        *self.projects.borrow_mut() = found;
+        self.sort.set_visible(!searching);
+        self.title.set_label(if searching {
+            tr!("Search Results", "Результаты поиска")
+        } else {
+            tr!("Notes", "Заметки")
+        });
+        self.empty.set_label(if searching {
+            tr!("Nothing found", "Ничего не найдено")
+        } else {
+            tr!("No notes here yet", "Здесь пока нет заметок")
+        });
         self.updating.set(true);
         {
             // Меняется только отличающаяся середина, чтобы список не прыгал.

@@ -176,7 +176,7 @@ fn same_content_no_copy() {
 fn move_and_remote_text_merge() {
     let (device, remote, server, note) = shared();
     let category = device.store.create_category(device.project(), None, "Кухня").unwrap();
-    device.store.move_note(note, Some(category)).unwrap();
+    device.store.move_note(note, device.project(), Some(category)).unwrap();
     remote.edit_note(server, "t", "чужой");
     device.sync(&remote);
     assert_eq!(device.notes(), [pair("t", "чужой")]);
@@ -278,7 +278,7 @@ fn note_moved_out_survives_category_deletion() {
     let device = Device::new();
     device.sync(&remote);
     let local = device.store.categories(device.project()).unwrap()[0].id;
-    device.store.move_note(device.note_id("t"), None).unwrap();
+    device.store.move_note(device.note_id("t"), device.project(), None).unwrap();
     device.store.delete_category(local).unwrap();
     device.sync(&remote);
     assert_eq!(device.notes(), [pair("t", "x")]);
@@ -672,4 +672,126 @@ fn old_pin_arrives_without_a_new_version() {
     device.store.pin_note(only_note(&device).id, false).unwrap();
     device.sync(&remote);
     assert!(!remote.note(note).unwrap().info.pinned);
+}
+
+fn place(device: &Device, note: Id) -> (String, Option<Id>) {
+    let info = device.store.note(note).unwrap().unwrap().info;
+    let projects = device.store.projects().unwrap();
+    (projects.into_iter().find(|p| p.id == info.project).unwrap().name, info.category)
+}
+
+fn project_id(device: &Device, name: &str) -> Id {
+    device.store.projects().unwrap().into_iter().find(|p| p.name == name).unwrap().id
+}
+
+#[test]
+fn note_moves_to_a_new_project() {
+    let (device, remote, server, note) = shared();
+    let other = device.store.add_project("Сад", "#3A944A").unwrap();
+    let category = device.store.create_category(other, None, "Грядки").unwrap();
+    device.store.move_note(note, other, Some(category)).unwrap();
+    device.sync(&remote);
+    let on_server = remote.note(server).unwrap();
+    let garden = remote.all_projects().into_iter().find(|p| p.name == "Сад").unwrap();
+    assert_eq!(garden.color, "#3A944A");
+    assert_eq!(on_server.info.project, garden.id);
+    assert_eq!(on_server.info.category, Some(remote.all_categories()[0].id));
+    assert_eq!(on_server.text, "старый");
+    assert_eq!(device.store.pending().unwrap().count, 0);
+
+    let second = Device::new();
+    second.sync(&remote);
+    let moved = second.store.notes(project_id(&second, "Сад"), NoteFilter::All).unwrap();
+    assert_eq!(moved.len(), 1);
+}
+
+#[test]
+fn project_move_merges_with_a_foreign_edit() {
+    let (device, remote, server, note) = shared();
+    let garden = remote.add_project("Сад");
+    device.sync(&remote);
+    device.store.move_note(note, project_id(&device, "Сад"), None).unwrap();
+    remote.edit_note(server, "t", "чужой");
+    device.sync(&remote);
+    let on_server = remote.note(server).unwrap();
+    assert_eq!((on_server.info.project, on_server.text.as_str()), (garden, "чужой"));
+    assert_eq!(device.notes(), [pair("t", "чужой")]);
+}
+
+#[test]
+fn edit_merges_with_a_foreign_project_move() {
+    let (device, remote, server, note) = shared();
+    let garden = remote.add_project("Сад");
+    device.store.save_note(note, "t", "мой").unwrap();
+    remote.move_note(server, garden, None);
+    device.sync(&remote);
+    assert_eq!(place(&device, note), ("Сад".into(), None));
+    let on_server = remote.note(server).unwrap();
+    assert_eq!((on_server.info.project, on_server.text.as_str()), (garden, "мой"));
+}
+
+/// Заметку перенесли здесь, а её прежний проект там удалили вместе с ней.
+#[test]
+fn note_moved_out_survives_project_deletion() {
+    let (device, remote, _, note) = shared();
+    let old = remote.all_projects()[0].id;
+    remote.add_project("Сад");
+    device.sync(&remote);
+    device.store.move_note(note, project_id(&device, "Сад"), None).unwrap();
+    remote.remove_project(old);
+    device.sync(&remote);
+    assert_eq!(remote.all_notes().len(), 1);
+    assert_eq!(place(&device, note).0, "Сад");
+    assert_eq!(device.store.projects().unwrap().len(), 1);
+}
+
+/// Проект, куда перенесли заметку, там удалили: он создаётся заново, заметка одна.
+#[test]
+fn note_moved_into_a_deleted_project_is_not_doubled() {
+    let (device, remote, server, note) = shared();
+    let garden = remote.add_project("Сад");
+    device.sync(&remote);
+    device.store.move_note(note, project_id(&device, "Сад"), None).unwrap();
+    remote.remove_project(garden);
+    device.sync(&remote);
+    device.sync(&remote);
+    assert_eq!(remote.all_notes().len(), 1);
+    assert_eq!(remote.all_notes()[0].info.id, server);
+    assert_eq!(device.notes().len(), 1);
+    assert_eq!(place(&device, note).0, "Сад");
+}
+
+/// Перенесли и удалили здесь, а там изменили: возвращается на прежнее место.
+#[test]
+fn moved_and_deleted_here_edited_there_returns() {
+    let (device, remote, server, note) = shared();
+    remote.add_project("Сад");
+    device.sync(&remote);
+    device.store.move_note(note, project_id(&device, "Сад"), None).unwrap();
+    device.store.delete_note(note).unwrap();
+    remote.edit_note(server, "t", "чужой");
+    device.sync(&remote);
+    assert_eq!(place(&device, note).0, "Дом");
+    assert_eq!(device.notes(), [pair("t", "чужой")]);
+}
+
+/// Там вынесли заметку из проекта и удалили его: здесь это та же заметка с той же правкой.
+#[test]
+fn foreign_move_out_of_a_deleted_project() {
+    let (device, remote, server, note) = shared();
+    let old = remote.all_projects()[0].id;
+    let garden = remote.add_project("Сад");
+    device.sync(&remote);
+    remote.move_note(server, garden, None);
+    remote.remove_project(old);
+    // Правка, сделанная уже после отправки своего и до чтения проектов.
+    let path = device.path.clone();
+    remote.on_next("projects", move |_| {
+        Store::open(&path).unwrap().save_note(note, "t", "мой").unwrap();
+    });
+    device.sync(&remote);
+    assert_eq!(place(&device, note), ("Сад".into(), None));
+    assert_eq!(remote.all_notes().len(), 1);
+    assert_eq!(remote.note(server).unwrap().text, "мой");
+    assert_eq!(device.store.projects().unwrap().len(), 1);
 }

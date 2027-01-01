@@ -1,5 +1,9 @@
 //! Клиент REST API: вход, обновление токенов, разбор ошибок.
 
+mod account;
+
+pub use account::{Me, RSession, RShare, TwoFactorSetup};
+
 use crate::remote::*;
 use crate::store::{Category, Project};
 use serde::Deserialize;
@@ -12,6 +16,9 @@ use std::time::Duration;
 use ureq::http::{Response, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::{Agent, Body, ResponseExt};
+
+/// Название в списке сессий аккаунта.
+pub const CLIENT: &str = "Private Notes Desktop, Linux";
 
 const API: &str = "/api/v1";
 const MAX_JSON: u64 = 64 * 1024 * 1024;
@@ -202,12 +209,17 @@ fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, RemoteError> {
     serde_json::from_slice(body).map_err(|_| RemoteError::Offline)
 }
 
-pub fn login(
-    input: &str,
-    email: &str,
-    password: &str,
-    lang: &str,
-) -> Result<(String, Session), LoginError> {
+#[derive(Clone, Default)]
+pub struct Credentials {
+    pub email: String,
+    pub password: String,
+    /// Код двухфакторного входа. Пустой, пока сервер его не спросил.
+    pub code: String,
+    /// Вернуть аккаунт, который ждёт удаления.
+    pub restore: bool,
+}
+
+pub fn login(input: &str, user: &Credentials, lang: &str) -> Result<(String, Session), LoginError> {
     #[derive(Deserialize)]
     struct Status {
         #[serde(rename = "setup_complete")]
@@ -241,9 +253,15 @@ pub fn login(
             error = LoginError::NotAServer;
             continue;
         };
-        let body = json!({"email": email.trim(), "password": password});
+        let mut body =
+            json!({"email": user.email.trim(), "password": user.password, "client": CLIENT});
+        let code = user.code.trim();
+        if !code.is_empty() {
+            body["code"] = code.into();
+        }
+        let action = if user.restore { "restore" } else { "login" };
         let response = agent
-            .post(format!("{base}{API}/auth/login"))
+            .post(format!("{base}{API}/auth/{action}"))
             .content_type("application/json")
             .send(body.to_string());
         return match check(response, MAX_JSON) {
@@ -272,17 +290,24 @@ enum Payload<'a> {
     Multipart { boundary: &'a str, body: &'a [u8] },
 }
 
+/// Копии пользуются одной сессией.
+#[derive(Clone)]
 pub struct HttpRemote {
     base: String,
     agent: Agent,
     store: Arc<dyn TokenStore>,
-    tokens: Mutex<Option<Tokens>>,
+    tokens: Arc<Mutex<Option<Tokens>>>,
 }
 
 impl HttpRemote {
     pub fn new(base: String, tokens: Arc<dyn TokenStore>, lang: String) -> Self {
         let current = tokens.load();
-        HttpRemote { base, agent: agent(&lang), store: tokens, tokens: Mutex::new(current) }
+        HttpRemote {
+            base,
+            agent: agent(&lang),
+            store: tokens,
+            tokens: Arc::new(Mutex::new(current)),
+        }
     }
 
     /// Забывает токены и отзывает сессию на сервере, если он доступен.
@@ -391,7 +416,11 @@ impl HttpRemote {
     }
 
     fn delete(&self, path: &str) -> Result<(), RemoteError> {
-        let body = self.call("DELETE", path, Payload::None)?;
+        self.empty("DELETE", path, Payload::None)
+    }
+
+    fn empty(&self, method: &str, path: &str, payload: Payload) -> Result<(), RemoteError> {
+        let body = self.call(method, path, payload)?;
         // Сервер отвечает 204 без тела; страницу мог прислать только портал Wi-Fi.
         if body.is_empty() { Ok(()) } else { Err(RemoteError::Offline) }
     }
@@ -538,6 +567,9 @@ impl Remote for HttpRemote {
         changes: &NotePatch,
     ) -> Result<RNote, RemoteError> {
         let mut body = json!({"version": version});
+        if let Some(project) = changes.project {
+            body["project"] = json!(project);
+        }
         if let Some(category) = changes.category {
             body["category"] = json!(category);
         }

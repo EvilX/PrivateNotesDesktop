@@ -196,6 +196,7 @@ impl Toolbar {
         };
         button("insert-link-symbolic", tr!("Link (Ctrl+K)", "Ссылка (Ctrl+K)"), Editor::ask_link);
         button("insert-image-symbolic", tr!("Image", "Картинка"), Editor::choose_image);
+        button("mail-attachment-symbolic", tr!("Files", "Файлы"), Editor::show_files);
         bar.append(&separator());
         button("edit-undo-symbolic", tr!("Undo (Ctrl+Z)", "Отменить (Ctrl+Z)"), Editor::undo);
         button(

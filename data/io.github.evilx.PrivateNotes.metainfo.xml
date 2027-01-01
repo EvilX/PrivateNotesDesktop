@@ -14,5 +14,16 @@
   <launchable type="desktop-id">io.github.evilx.PrivateNotes.desktop</launchable>
   <url type="homepage">https://github.com/EvilX/PrivateNotesDesktop</url>
   <content_rating type="oars-1.1"/>
-  <releases><release version="0.1.0" date="2027-01-01"/></releases>
+  <releases>
+    <release version="0.2.0" date="2027-01-01">
+      <description>
+        <ul>
+          <li>Two-factor login, sessions and password change</li>
+          <li>Search, public links, files and moving notes between projects</li>
+          <li>Project colors, a menu on note cards, 12- and 24-hour time</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.1.0" date="2027-01-01"/>
+  </releases>
 </component>

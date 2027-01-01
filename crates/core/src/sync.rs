@@ -354,12 +354,6 @@ impl Cycle<'_> {
         for project in &projects {
             self.changed(self.store.apply_project(project)?);
         }
-        for server in self.store.server_projects()? {
-            if !alive.contains(&server) && !self.require(|r| r.project_exists(server))? {
-                self.store.project_gone(server)?;
-                (self.on_change)();
-            }
-        }
 
         let mut categories: HashMap<ServerId, HashSet<ServerId>> = HashMap::new();
         for project in &projects {
@@ -376,7 +370,13 @@ impl Cycle<'_> {
 
         self.pull_notes()?;
 
-        // После заметок: их могли вынести из удалённой категории.
+        // После заметок: их могли вынести из удалённых проекта или категории.
+        for server in self.store.server_projects()? {
+            if !alive.contains(&server) && !self.require(|r| r.project_exists(server))? {
+                self.store.project_gone(server)?;
+                (self.on_change)();
+            }
+        }
         for (project, alive) in &categories {
             self.changed(self.store.categories_gone(*project, alive)?);
         }

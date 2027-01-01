@@ -79,3 +79,18 @@ fn drop_zones() {
     assert_eq!(Zones { inside: true, ..Zones::default() }.pick(0.0), Some(Zone::Inside));
     assert_eq!(Zones::default().pick(0.5), None);
 }
+
+/// Время и порядок дня и месяца берутся из образцов даты в локали системы.
+#[test]
+fn dates_follow_the_locale() {
+    use private_notes::dates::{TimeFormat, month_first, twelve_hours};
+    let auto = |gnome, sample| twelve_hours(TimeFormat::Auto, gnome, sample);
+    assert!(auto(None, "01:05:00 PM") && auto(None, "1:05:00 PM") && auto(None, "下午1:05"));
+    assert!(!auto(None, "13:05:00") && !auto(None, "13.05.00") && !auto(None, ""));
+    // Переключатель GNOME важнее локали.
+    assert!(!auto(Some("24h"), "01:05:00 PM") && auto(Some("12h"), "13:05:00"));
+    assert!(twelve_hours(TimeFormat::H12, Some("24h"), "13:05:00"));
+    assert!(!twelve_hours(TimeFormat::H24, Some("12h"), "01:05:00 PM"));
+    assert!(month_first("11/25/2033") && month_first("2033年11月25日"));
+    assert!(!month_first("25/11/33") && !month_first("25.11.2033"));
+}

@@ -1,10 +1,12 @@
 //! Окно входа.
 
+use crate::dialogs::ask;
 use crate::i18n::lang;
 use crate::{settings, tr};
 use adw::prelude::*;
 use gtk::{gio, glib};
-use private_notes_core::http::{LoginError, Session, is_insecure, login, server_urls};
+use private_notes_core::http::{Credentials, LoginError, Session, is_insecure, login, server_urls};
+use std::cell::Cell;
 use std::rc::Rc;
 
 /// Аккаунт, в который нужно войти снова.
@@ -61,6 +63,11 @@ pub fn show(
     fields.add(&server);
     fields.add(&email);
     fields.add(&password);
+    let code = adw::EntryRow::builder()
+        .title(tr!("Code from the app or a recovery code", "Код из приложения или резервный код"))
+        .visible(false)
+        .build();
+    fields.add(&code);
 
     let message = |class: &str| {
         gtk::Label::builder()
@@ -148,7 +155,14 @@ pub fn show(
         }
     });
 
+    // Согласие вернуть аккаунт, который ждёт удаления. Для другого не действует.
+    let restore = Rc::new(Cell::new(false));
+    email.connect_changed({
+        let restore = restore.clone();
+        move |_| restore.set(false)
+    });
     let submit = {
+        let code = code.clone();
         let (window, server, email, password, button) =
             (window.clone(), server.clone(), email.clone(), password.clone(), button.clone());
         let done = Rc::new(done);
@@ -156,9 +170,14 @@ pub fn show(
             if !fields.is_sensitive() {
                 return;
             }
-            let (address, login_email, secret) =
-                (server.text().to_string(), email.text().to_string(), password.text().to_string());
-            if login_email.trim().is_empty() || secret.is_empty() {
+            let address = server.text().to_string();
+            let user = Credentials {
+                email: email.text().into(),
+                password: password.text().into(),
+                code: if code.is_visible() { code.text().into() } else { String::new() },
+                restore: restore.get(),
+            };
+            if user.email.trim().is_empty() || user.password.is_empty() {
                 error.set_label(tr!("Enter the email and password", "Введите email и пароль"));
                 error.set_visible(true);
                 return;
@@ -174,13 +193,13 @@ pub fn show(
             };
             busy(true);
             error.set_visible(false);
+            let (code, restore, button) = (code.clone(), restore.clone(), button.clone());
             let (window, error, password, done, expired) =
                 (window.clone(), error.clone(), password.clone(), done.clone(), expired.clone());
             glib::spawn_future_local(async move {
-                let result =
-                    gio::spawn_blocking(move || login(&address, &login_email, &secret, lang()))
-                        .await
-                        .unwrap_or(Err(LoginError::Offline));
+                let result = gio::spawn_blocking(move || login(&address, &user, lang()))
+                    .await
+                    .unwrap_or(Err(LoginError::Offline));
                 busy(false);
                 let message = match result {
                     Ok((base, session)) => {
@@ -192,16 +211,45 @@ pub fn show(
                         }
                         tr!("This is a different account", "Это другой аккаунт").to_owned()
                     }
+                    Err(LoginError::Rejected { code: reason, .. })
+                        if reason == "two_factor_required" && !code.is_visible() =>
+                    {
+                        code.set_visible(true);
+                        code.grab_focus();
+                        return;
+                    }
+                    Err(LoginError::Rejected { code: reason, .. })
+                        if reason == "account_pending_deletion" && !restore.get() =>
+                    {
+                        ask(
+                            &window,
+                            tr!("Restore the Account?", "Вернуть аккаунт?"),
+                            tr!(
+                                "It is scheduled for deletion. Restoring it cancels the deletion",
+                                "Он ожидает удаления. Если его вернуть, удаление отменится"
+                            ),
+                            tr!("Restore Account", "Вернуть аккаунт"),
+                            move || {
+                                restore.set(true);
+                                button.emit_clicked();
+                            },
+                        );
+                        return;
+                    }
                     Err(e) => login_message(&e),
                 };
                 error.set_label(&message);
                 error.set_visible(true);
-                password.grab_focus();
+                if code.is_visible() {
+                    code.grab_focus();
+                } else {
+                    password.grab_focus();
+                }
             });
         }
     };
     let submit = Rc::new(submit);
-    for row in [server.upcast_ref::<adw::EntryRow>(), &email, password.upcast_ref()] {
+    for row in [server.upcast_ref::<adw::EntryRow>(), &email, password.upcast_ref(), &code] {
         let submit = submit.clone();
         row.connect_entry_activated(move |_| submit());
     }

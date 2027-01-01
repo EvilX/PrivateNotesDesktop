@@ -100,7 +100,7 @@ fn note_filters() {
     assert_eq!(ids(NoteFilter::Uncategorized), [free]);
     assert_eq!(ids(NoteFilter::Category(outer)), [in_outer]);
 
-    store.move_note(free, Some(outer)).unwrap();
+    store.move_note(free, project, Some(outer)).unwrap();
     assert!(ids(NoteFilter::Uncategorized).is_empty());
     assert_eq!(ids(NoteFilter::Category(outer)).len(), 2);
 }
@@ -234,7 +234,8 @@ fn old_database_gets_the_order() {
     db.execute_batch(
         "ALTER TABLE project DROP COLUMN sort; ALTER TABLE category DROP COLUMN sort;
          ALTER TABLE note DROP COLUMN pinned; ALTER TABLE note DROP COLUMN base_pinned;
-         ALTER TABLE note DROP COLUMN created_at; PRAGMA user_version = 1;",
+         ALTER TABLE note DROP COLUMN created_at; ALTER TABLE note DROP COLUMN base_project;
+         PRAGMA user_version = 1;",
     )
     .unwrap();
     drop(db);
@@ -272,4 +273,71 @@ fn notes_are_ordered_and_pinned() {
     assert_eq!(store.note(ids[1]).unwrap().unwrap().info.updated_at, before);
     assert_eq!(titles(NoteOrder::Updated), "вАб");
     assert_eq!(titles(NoteOrder::Title), "Авб");
+}
+
+#[test]
+fn project_has_a_color() {
+    let (_dir, store) = open();
+    let id = store.add_project("Дом", "#1C71D8").unwrap();
+    assert_eq!(store.projects().unwrap()[0].color, "#1C71D8");
+    store.edit_project(id, "Дача", "#3A944A").unwrap();
+    let project = &store.projects().unwrap()[0];
+    assert_eq!((project.name.as_str(), project.color.as_str()), ("Дача", "#3A944A"));
+}
+
+#[test]
+fn note_moves_only_to_a_category_of_the_project() {
+    let (_dir, store) = open();
+    let id = store.add_project("Дом", "#1C71D8").unwrap();
+    let other = store.create_project("Сад").unwrap();
+    let category = store.create_category(other, None, "Грядки").unwrap();
+    let note = store.create_note(id, None).unwrap();
+    assert!(matches!(store.move_note(note, id, Some(category)), Err(Error::NotFound)));
+    store.move_note(note, other, Some(category)).unwrap();
+    let info = store.note(note).unwrap().unwrap().info;
+    assert_eq!((info.project, info.category), (other, Some(category)));
+}
+
+/// Файл, который уже на сервере, заново не отправляется.
+#[test]
+fn uploaded_image_is_remembered() {
+    let (_dir, store) = open();
+    let project = store.create_project("Дом").unwrap();
+    let note = store.create_note(project, None).unwrap();
+    assert_eq!(store.server_note(note).unwrap(), None);
+    let server = Id::new_v4();
+    let png = b"\x89PNG\r\n\x1a\nimage";
+    store.remember_image(note, server, "a.png", png).unwrap();
+    store.remember_image(note, server, "a.png", png).unwrap();
+    let image = store.attachment(server).unwrap().unwrap();
+    assert_eq!(std::fs::read(image.path).unwrap(), png);
+    assert_eq!(image.content_type, "image/png");
+    store.forget_image(server).unwrap();
+    assert!(store.attachment(server).unwrap().is_none());
+}
+
+/// Как на сервере: слова в любом порядке, «"фраза"», «-исключить», по всем проектам.
+#[test]
+fn search_looks_in_every_project() {
+    let (_dir, store) = open();
+    let add = |project, title: &str, text: &str| {
+        let id = store.create_note(project, None).unwrap();
+        store.save_note(id, title, text).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        id
+    };
+    let (a, b) = (store.create_project("a").unwrap(), store.create_project("b").unwrap());
+    add(a, "Ёлка", "купить гирлянду и шары");
+    add(b, "Покупки", "Гирлянда, ЕЛКА");
+    let gone = add(b, "Елка старая", "");
+    store.delete_note(gone).unwrap();
+    let find = |query: &str| -> Vec<String> {
+        store.search(query).unwrap().into_iter().map(|n| n.title).collect()
+    };
+    assert_eq!(find("елка"), ["Ёлка", "Покупки"]); // совпадение в заголовке выше
+    assert_eq!(find("шары ёлка"), ["Ёлка"]);
+    assert_eq!(find("гирлянд"), ["Покупки", "Ёлка"]);
+    assert_eq!(find("\"гирлянду и\""), ["Ёлка"]);
+    assert_eq!(find("гирлянд -шары"), ["Покупки"]);
+    assert!(find("100%").is_empty() && find("  ").is_empty() && find("-").is_empty());
 }

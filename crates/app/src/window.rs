@@ -1,17 +1,23 @@
 //! Главное окно: вкладки проектов, три колонки, строка состояния.
 
 use crate::categories::{Categories, CategoryAction};
-use crate::dialogs::{ask_name, choose_category, choose_parent, confirm, popup_menu};
+use crate::dialogs::{
+    ask_name, ask_project, choose_note_place, choose_parent, confirm, popup_menu,
+};
 use crate::editor::{Editor, EditorEvent};
 use crate::i18n::lang;
 use crate::login::{self, Account};
 use crate::notes::{NoteAction, Notes, restore_selection};
+use crate::online::{message, request};
 use crate::secrets::Keyring;
 use crate::tabs::{TabAction, Tabs};
-use crate::{APP_ID, app, conflict_suffix, palette, settings, tr, view_menu};
+use crate::{
+    APP_ID, account, app, conflict_suffix, files, palette, settings, shares, tr, view_menu,
+};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use private_notes_core::http::{HttpRemote, TokenStore, Tokens};
+use private_notes_core::remote::{RAttachment, Remote, ServerId};
 use private_notes_core::store::{self, Id, NoteFilter, Pending, Project, Store};
 use private_notes_core::worker::{Event, Worker};
 use std::cell::{Cell, RefCell};
@@ -29,6 +35,8 @@ pub struct Window {
     account: Account,
     keyring: Arc<Keyring>,
     worker: RefCell<Option<Worker>>,
+    /// Для запросов мимо базы. Сессия общая с `worker`.
+    remote: RefCell<Option<HttpRemote>>,
     tabs: Rc<Tabs>,
     content: gtk::Stack,
     banner: adw::Banner,
@@ -106,6 +114,7 @@ impl Window {
                 keyring: Arc::new(Keyring::new(&account.server, &account.email)),
                 account,
                 worker: RefCell::new(None),
+                remote: RefCell::new(None),
                 tabs: Tabs::new(move |action| {
                     let Some(window) = on_tab.upgrade() else { return };
                     match action {
@@ -180,6 +189,7 @@ impl Window {
         });
         let menu = gio::Menu::new();
         menu.append(Some(tr!("Synchronize", "Синхронизировать")), Some("win.sync"));
+        menu.append(Some(tr!("Account", "Аккаунт")), Some("win.account"));
         menu.append(Some(tr!("Settings", "Настройки")), Some("win.settings"));
         menu.append(Some(tr!("About", "О приложении")), Some("win.about"));
         menu.append(Some(tr!("Log Out…", "Выйти…")), Some("win.logout"));
@@ -266,12 +276,25 @@ impl Window {
                     "Заметку изменили на другом устройстве. Ваша версия сохранена отдельно"
                 )),
                 EditorEvent::Message(text) => return window.toast(&text),
+                EditorEvent::Files => {
+                    if let Some(id) = window.editor.note() {
+                        window.files(id);
+                    }
+                    return;
+                }
+                EditorEvent::OpenFile(id) => return window.open_file(id),
             }
             window.local_change();
         });
 
         self.action("sync", &["<Control>r", "F5"], Self::kick);
         self.action("new-note", &["<Control>n"], |w| w.note_action(NoteAction::New));
+        self.action("search", &["<Control>f"], |w| w.notes.focus_search());
+        self.action("redraw-dates", &[], |w| {
+            w.notes.redraw();
+            w.reload();
+        });
+        self.action("account", &[], Self::show_account);
         self.action("settings", &["<Control>comma"], |w| {
             w.settings();
         });
@@ -448,6 +471,7 @@ impl Window {
                     "Хранилище ключей недоступно: в следующий раз придётся войти снова"
                 ));
             }
+            window.remote.replace(Some(remote.clone()));
             let suffix = conflict_suffix().to_owned();
             let (worker, events) =
                 Worker::spawn(app::data_dir(), Box::new(remote), suffix, SYNC_INTERVAL, SYNC_DELAY);
@@ -468,6 +492,7 @@ impl Window {
             }
             Event::Changed => self.queue_reload(),
             Event::SessionExpired => {
+                self.remote.replace(None);
                 self.online.set(Some(false));
                 self.update_status();
                 self.banner.set_revealed(true);
@@ -495,6 +520,130 @@ impl Window {
                 window.online.set(None);
                 window.update_status();
                 window.start_worker(Some(session.tokens));
+            }
+        });
+    }
+
+    /// Пароль сменили: сервер закрыл и эту сессию.
+    fn session_ended(&self) {
+        self.remote.replace(None);
+        let (worker, this) = (self.worker.take(), self.this.clone());
+        glib::spawn_future_local(async move {
+            // Иначе прежний поток стёр бы токены, полученные при новом входе.
+            let stop = move || {
+                if let Some(worker) = worker {
+                    worker.stop();
+                }
+            };
+            let _ = gio::spawn_blocking(stop).await;
+            if let Some(window) = this.upgrade().filter(|w| w.window.is_visible()) {
+                window.event(Event::SessionExpired);
+                window.login_again();
+            }
+        });
+    }
+
+    // Прямо на сервере.
+
+    fn online(&self) -> Option<HttpRemote> {
+        let remote = self.remote.borrow().clone();
+        if remote.is_none() {
+            self.toast(tr!("There is no connection to the server", "Нет связи с сервером"));
+        }
+        remote
+    }
+
+    /// Сервер и id заметки на нём.
+    fn on_server(&self, id: Id) -> Option<(HttpRemote, ServerId)> {
+        self.editor.flush();
+        let Some(note) = self.check(self.store.server_note(id))? else {
+            self.kick();
+            self.toast(tr!(
+                "The note is not on the server yet. Try again in a few seconds",
+                "Заметки ещё нет на сервере. Повторите через несколько секунд"
+            ));
+            return None;
+        };
+        Some((self.online()?, note))
+    }
+
+    fn show_account(&self) {
+        let Some(remote) = self.online() else { return };
+        let this = self.this.clone();
+        account::show(&self.window, remote, move || {
+            if let Some(window) = this.upgrade() {
+                window.session_ended();
+            }
+        });
+    }
+
+    pub fn share(&self, id: Id) {
+        if let Some((remote, note)) = self.on_server(id) {
+            shares::show(&self.window, remote, note);
+        }
+    }
+
+    fn files(&self, id: Id) {
+        // Файлы вставляются в открытую заметку.
+        if self.editor.note() != Some(id) {
+            self.note_action(NoteAction::Select(id));
+            self.notes.select(self.editor.note());
+        }
+        let Some((remote, note)) = self.on_server(id) else { return };
+        let (insert, deleted) = (self.this.clone(), self.this.clone());
+        files::show(
+            &self.window,
+            remote,
+            note,
+            move |file| {
+                if let Some(window) = insert.upgrade() {
+                    window.insert_file(id, file);
+                }
+            },
+            move |file| {
+                if let Some(window) = deleted.upgrade() {
+                    window.check(window.store.forget_image(file));
+                    window.editor.forget_file(file);
+                }
+            },
+        );
+    }
+
+    fn insert_file(&self, note: Id, file: RAttachment) {
+        let here = self.store.attachment(file.id).ok().flatten().is_some_and(|a| a.path.exists());
+        if !file.is_image || here {
+            if self.editor.note() == Some(note) {
+                self.editor.insert_file(file.id, &file.filename);
+            }
+            return;
+        }
+        let Some(remote) = self.online() else { return };
+        let (this, url) = (self.this.clone(), file.url.clone());
+        request(
+            &remote,
+            move |r| r.download(&url),
+            move |result| {
+                let Some(window) = this.upgrade() else { return };
+                match result {
+                    Ok(bytes) => {
+                        let saved =
+                            window.store.remember_image(note, file.id, &file.filename, &bytes);
+                        if window.check(saved).is_some() && window.editor.note() == Some(note) {
+                            window.editor.insert_file(file.id, &file.filename);
+                        }
+                    }
+                    Err(e) => window.toast(&message(&e)),
+                }
+            },
+        );
+    }
+
+    fn open_file(&self, id: Id) {
+        let Some(remote) = self.online() else { return };
+        let this = self.this.clone();
+        files::open(&self.window, &remote, id, move |text| {
+            if let Some(window) = this.upgrade() {
+                window.toast(text);
             }
         });
     }
@@ -548,13 +697,22 @@ impl Window {
 
         let typing = self.editor.note().is_some() && self.editor.has_focus();
         self.editor.refresh();
+        let query = self.notes.query();
+        if !query.is_empty() {
+            let Some(found) = self.check(self.store.search(&query)) else { return };
+            let projects = self.projects.borrow();
+            let names = projects.iter().map(|p| (p.id, p.name.clone())).collect();
+            // Открытая заметка остаётся, даже если её нет среди найденных.
+            let selected = self.editor.note().filter(|id| found.iter().any(|n| n.id == *id));
+            return self.notes.show(found, selected, Some(names));
+        }
         let notes = self.store.notes(project, self.filter.get());
         let Some(mut notes) = self.check(notes) else { return };
         self.notes.order().sort(&mut notes);
         let new: Vec<Id> = notes.iter().map(|n| n.id).collect();
         let current = self.editor.note();
         let selected = restore_selection(&self.notes.ids(), current, &new).or(new.first().copied());
-        self.notes.show(notes, selected);
+        self.notes.show(notes, selected, None);
         if selected != current {
             // Заметку убрали на другом устройстве, пока в ней печатали: продолжение
             // не должно попасть в соседнюю.
@@ -584,6 +742,7 @@ impl Window {
         }
         self.project.set(Some(id));
         self.filter.set(NoteFilter::All);
+        self.notes.clear_search();
         self.queue_reload();
     }
 
@@ -601,7 +760,7 @@ impl Window {
             tab,
             at,
             vec![
-                (tr!("Rename…", "Переименовать…"), true, run(Self::rename_project)),
+                (tr!("Edit…", "Изменить…"), true, run(Self::edit_project)),
                 (tr!("Move Left", "Левее"), place > 0, run(|w, id| w.shift_project(id, -1))),
                 (
                     tr!("Move Right", "Правее"),
@@ -640,21 +799,29 @@ impl Window {
     }
 
     fn new_project(&self) {
-        let create = self.later(|w, name: &str| {
-            if let Some(id) = w.check(w.store.create_project(name)) {
+        let create = self.later(|w, (name, color): &(String, String)| {
+            if let Some(id) = w.check(w.store.add_project(name, color)) {
                 w.select_project(id);
             }
         });
-        ask_name(&self.window, tr!("New Project", "Новый проект"), "", create);
+        let title = tr!("New Project", "Новый проект");
+        ask_project(&self.window, title, None, move |name, color| {
+            create(&(name.to_owned(), color.to_owned()))
+        });
     }
 
-    fn rename_project(&self, id: Id) {
-        let name = self.projects.borrow().iter().find(|p| p.id == id).map(|p| p.name.clone());
-        let rename = self.later(move |w, name: &str| {
-            w.check(w.store.rename_project(id, name));
+    fn edit_project(&self, id: Id) {
+        let Some(project) = self.projects.borrow().iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let edit = self.later(move |w, (name, color): &(String, String)| {
+            w.check(w.store.edit_project(id, name, color));
         });
-        let title = tr!("Rename Project", "Переименовать проект");
-        ask_name(&self.window, title, &name.unwrap_or_default(), rename);
+        let title = tr!("Edit Project", "Изменить проект");
+        let current = Some((project.name.as_str(), project.color.as_str()));
+        ask_project(&self.window, title, current, move |name, color| {
+            edit(&(name.to_owned(), color.to_owned()))
+        });
     }
 
     fn delete_project(&self, id: Id) {
@@ -678,7 +845,9 @@ impl Window {
         let Some(project) = self.project.get() else { return };
         match action {
             CategoryAction::Select(filter) => {
-                if self.filter.get() != filter {
+                let searching = !self.notes.query().is_empty();
+                self.notes.clear_search();
+                if self.filter.get() != filter || searching {
                     if self.editor.open(None) {
                         self.filter.set(filter);
                     }
@@ -707,7 +876,7 @@ impl Window {
             }
             CategoryAction::PutNote(id, category) => {
                 self.editor.flush();
-                self.check(self.store.move_note(id, category));
+                self.check(self.store.move_note(id, project, category));
                 self.local_change();
             }
             CategoryAction::Move(id) => {
@@ -750,13 +919,17 @@ impl Window {
         match action {
             NoteAction::Select(id) => {
                 if self.editor.note() != Some(id) && !self.editor.open(Some(id)) {
-                    self.queue_reload();
+                    return self.queue_reload();
+                }
+                if !self.notes.query().is_empty() {
+                    self.show_place(id);
                 }
             }
             NoteAction::New => {
                 if !self.editor.flush() {
                     return;
                 }
+                self.notes.clear_search();
                 let category = match self.filter.get() {
                     NoteFilter::Category(id) => Some(id),
                     _ => None,
@@ -772,20 +945,26 @@ impl Window {
                 self.check(self.store.pin_note(id, pinned));
                 self.local_change();
             }
+            NoteAction::Share(id) => self.share(id),
+            NoteAction::Files(id) => self.files(id),
             NoteAction::Reorder => self.reload(),
             NoteAction::SettingsNotSaved(e) => self.view_not_saved(&e),
             NoteAction::Move(id) => {
-                let (Some(categories), Some(Some(note))) =
-                    (self.check(self.store.categories(project)), self.check(self.store.note(id)))
-                else {
-                    return;
-                };
-                let change = self.later(move |w, category: &Option<Id>| {
-                    w.editor.flush();
-                    w.check(w.store.move_note(id, *category));
+                let Some(Some(note)) = self.check(self.store.note(id)) else { return };
+                let projects = self.projects.borrow().clone();
+                let places = projects.into_iter().map(|project| {
+                    self.store.categories(project.id).map(|categories| (project, categories))
                 });
-                choose_category(&self.window, &categories, note.info.category, move |category| {
-                    change(&category)
+                let Some(places) = self.check(places.collect()) else { return };
+                let change = self.later(move |w, (project, category): &(Id, Option<Id>)| {
+                    w.editor.flush();
+                    w.check(w.store.move_note(id, *project, *category));
+                });
+                let place = (note.info.project, note.info.category);
+                choose_note_place(&self.window, places, place, move |project, category| {
+                    if (project, category) != place {
+                        change(&(project, category));
+                    }
                 });
             }
             NoteAction::Delete(id) => {
@@ -802,6 +981,26 @@ impl Window {
                 );
             }
         }
+    }
+
+    /// Переходит туда, где лежит найденная заметка, если сейчас открыто другое место.
+    fn show_place(&self, id: Id) {
+        let Some(Some(note)) = self.check(self.store.note(id)) else { return };
+        let category = note.info.category;
+        let visible = match self.filter.get() {
+            NoteFilter::All => true,
+            NoteFilter::Uncategorized => category.is_none(),
+            NoteFilter::Category(filter) => category == Some(filter),
+        };
+        if self.project.get() == Some(note.info.project) && visible {
+            return;
+        }
+        self.filter.set(NoteFilter::All);
+        if self.project.replace(Some(note.info.project)) != Some(note.info.project) {
+            // Вкладки перестроятся и покажут новый проект.
+            self.projects.borrow_mut().clear();
+        }
+        self.queue_reload();
     }
 
     // Меню.
@@ -903,6 +1102,8 @@ impl Window {
                 remote
             })
             .await;
+            files::forget_opened();
+            window.remote.replace(None);
             let wiped = window.check(window.store.wipe()).is_some();
             if wiped && window.window.is_visible() {
                 app::start(&window.app, window.store.clone());

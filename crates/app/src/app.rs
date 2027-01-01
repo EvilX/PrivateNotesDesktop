@@ -2,7 +2,7 @@
 
 use crate::login::Account;
 use crate::window::Window;
-use crate::{APP_ID, i18n, login, palette, tr};
+use crate::{APP_ID, files, i18n, login, palette, tr};
 use adw::prelude::*;
 use gtk::glib;
 use private_notes_core::store::{self, Store};
@@ -19,8 +19,16 @@ pub fn run() -> glib::ExitCode {
     i18n::load();
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_startup(|_| {
-        let css = gtk::CssProvider::new();
-        css.load_from_string(
+        styles();
+        palette::load();
+    });
+    app.connect_activate(activate);
+    app.run()
+}
+
+pub fn styles() {
+    let css = gtk::CssProvider::new();
+    css.load_from_string(
             ".note-text { background: transparent; }
              .note-title, .note-title:focus-within { background: none; outline: none; box-shadow: none;
                  padding: 12px 16px 4px; }
@@ -57,17 +65,17 @@ pub fn run() -> glib::ExitCode {
              .palette-check { min-width: 20px; min-height: 20px; border-radius: 10px; opacity: 0;
                  background: @accent_bg_color; color: @accent_fg_color; -gtk-icon-size: 14px; }
              flowboxchild:selected .palette-check { opacity: 1; }
+             .note-actions { min-width: 24px; min-height: 24px; padding: 0; }
+             .colors { padding: 6px; }
+             .colors button { min-width: 34px; min-height: 34px; padding: 0; border-radius: 9999px; }
+             .colors button:checked { background: none; box-shadow: inset 0 0 0 2px @accent_bg_color; }
              .tree-arrow { min-width: 20px; min-height: 20px; padding: 0; }",
         );
-        gtk::style_context_add_provider_for_display(
-            &gtk::gdk::Display::default().expect("activate приходит после открытия дисплея"),
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-        palette::load();
-    });
-    app.connect_activate(activate);
-    app.run()
+    gtk::style_context_add_provider_for_display(
+        &gtk::gdk::Display::default().expect("activate приходит после открытия дисплея"),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
 }
 
 fn activate(app: &adw::Application) {
@@ -75,6 +83,7 @@ fn activate(app: &adw::Application) {
         window.present();
         return;
     }
+    files::forget_opened();
     match Store::open(&data_dir()) {
         Ok(store) => start(app, Rc::new(store)),
         Err(e) => show_error(app, &e),

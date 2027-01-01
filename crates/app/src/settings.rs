@@ -1,7 +1,7 @@
 //! Окно настроек.
 
 use crate::palette::{self, PALETTES, Palette};
-use crate::{i18n, tr};
+use crate::{dates, i18n, tr};
 use adw::prelude::*;
 use gtk::glib;
 
@@ -18,6 +18,16 @@ pub fn show(
         .build();
     let group = adw::PreferencesGroup::builder().title(tr!("Interface", "Интерфейс")).build();
     group.add(&language);
+    let time = adw::ComboRow::builder()
+        .title(tr!("Time Format", "Формат времени"))
+        .model(&gtk::StringList::new(&[
+            tr!("As in the System", "Как в системе"),
+            tr!("24-Hour", "24 часа"),
+            tr!("12-Hour", "12 часов"),
+        ]))
+        .selected(dates::index() as u32)
+        .build();
+    group.add(&time);
     let page = adw::PreferencesPage::builder()
         .title(tr!("General", "Общие"))
         .icon_name("preferences-system-symbolic")
@@ -44,6 +54,20 @@ pub fn show(
             dialog.force_close();
             changed();
         });
+    });
+    let weak = dialog.downgrade();
+    time.connect_selected_notify(move |row| {
+        let (Some(dialog), index) = (weak.upgrade(), row.selected() as usize) else { return };
+        if index >= dates::FORMATS.len() || index == dates::index() {
+            return;
+        }
+        if let Err(e) = dates::set(index) {
+            not_saved(&dialog, &e);
+            row.set_selected(dates::index() as u32);
+            return;
+        }
+        // В окне входа дат нет, и действия тоже.
+        let _ = dialog.activate_action("win.redraw-dates", None);
     });
     dialog.present(Some(parent));
     dialog

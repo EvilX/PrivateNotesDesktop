@@ -1,6 +1,7 @@
 //! Проверка с настоящим сервером. Запускается через scripts/live-test.sh.
 
-use private_notes_core::http::{HttpRemote, LoginError, TokenStore, Tokens, login};
+use private_notes_core::http::{Credentials, HttpRemote, LoginError, TokenStore, Tokens, login};
+use private_notes_core::remote::Remote;
 use private_notes_core::store::{Id, NoteFilter, Store};
 use private_notes_core::sync::sync_once;
 use std::collections::BTreeMap;
@@ -25,6 +26,10 @@ impl TokenStore for Memory {
     }
 }
 
+fn user(password: &str) -> Credentials {
+    Credentials { email: EMAIL.into(), password: password.into(), ..Credentials::default() }
+}
+
 struct Device {
     store: Store,
     remote: HttpRemote,
@@ -34,7 +39,7 @@ struct Device {
 
 impl Device {
     fn new(server: &str) -> Self {
-        let (base, session) = login(server, EMAIL, PASSWORD, "ru").unwrap();
+        let (base, session) = login(server, &user(PASSWORD), "ru").unwrap();
         let tokens = Arc::new(Memory::default());
         tokens.save(&session.tokens);
         let dir = tempfile::tempdir().unwrap();
@@ -95,7 +100,7 @@ fn two_devices_agree() {
         .header("Content-Type", "application/json")
         .send(body)
         .expect("регистрация первого пользователя");
-    let wrong = login(&server, EMAIL, "wrong", "ru");
+    let wrong = login(&server, &user("wrong"), "ru");
     assert!(matches!(wrong, Err(LoginError::Rejected { .. })), "{wrong:?}");
 
     let a = Device::new(&server);
@@ -150,7 +155,7 @@ fn two_devices_agree() {
     // Правка и перенос.
     let on_b = b.find("Плита");
     b.store.save_note(on_b, "Плита", "новый текст\n").unwrap();
-    b.store.move_note(on_b, None).unwrap();
+    b.store.move_note(on_b, b.project(), None).unwrap();
     b.sync();
     a.sync();
     assert_eq!(a.contents()["Плита"], (None, "новый текст\n".into()));
@@ -164,6 +169,41 @@ fn two_devices_agree() {
     assert!(info(&b).pinned);
     assert_eq!((info(&a).updated_at, info(&b).updated_at), (before.clone(), before));
     assert_eq!(info(&a).created_at, info(&b).created_at);
+
+    // Перенос в другой проект и обратно, цвет проекта.
+    let other = a.store.add_project("Архив", "#E62D42").unwrap();
+    let shelf = a.store.create_category(other, None, "Полка").unwrap();
+    a.store.move_note(note, other, Some(shelf)).unwrap();
+    a.sync();
+    b.sync();
+    let projects = b.store.projects().unwrap();
+    let archive = projects.iter().find(|p| p.name == "Архив").unwrap();
+    assert_eq!(archive.color, "#E62D42");
+    let moved = b.store.note(on_b).unwrap().unwrap().info;
+    assert_eq!(moved.project, archive.id);
+    assert!(moved.category.is_some());
+    a.store.move_note(note, project, None).unwrap();
+    a.sync();
+    a.store.delete_project(other).unwrap();
+    a.sync();
+    b.sync();
+
+    // Публичные ссылки, файлы и сессии идут на сервер напрямую.
+    let on_server = a.store.server_note(note).unwrap().unwrap();
+    let share = a.remote.create_share(on_server, "секрет").unwrap();
+    assert!(share.has_password && a.remote.shares(on_server).unwrap() == [share.clone()]);
+    a.remote.delete_share(share.id).unwrap();
+    let file = a.remote.upload(on_server, "список.txt", b"1\n2\n").unwrap();
+    assert!(!file.is_image);
+    let fresh = b.remote.attachment(file.id).unwrap();
+    assert_eq!(b.remote.download(&fresh.url).unwrap(), b"1\n2\n");
+    a.remote.delete_attachment(file.id).unwrap();
+    assert!(a.remote.note(on_server).unwrap().attachments.iter().all(|f| f.id != file.id));
+    let sessions = a.remote.sessions().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(sessions.iter().all(|s| s.client == private_notes_core::http::CLIENT));
+    assert!(!a.remote.me().unwrap().two_factor_enabled);
+    assert_eq!(a.remote.setup_two_factor().unwrap().otpauth_url.split(':').next(), Some("otpauth"));
 
     // Конфликт: обе версии остаются на обоих устройствах.
     a.store.save_note(note, "Плита", "с первого\n").unwrap();

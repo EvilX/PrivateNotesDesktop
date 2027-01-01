@@ -17,7 +17,7 @@ pub type Id = uuid::Uuid;
 pub const MAX_CATEGORY_DEPTH: usize = 3;
 pub const DEFAULT_COLOR: &str = "#607D8B";
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 /// Из версии 1 в 2. Порядок придёт с первой же синхронизацией.
 const ADD_SORT: &str = "
 ALTER TABLE project ADD COLUMN sort INTEGER;
@@ -29,6 +29,11 @@ ALTER TABLE note ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE note ADD COLUMN base_pinned INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE note ADD COLUMN created_at TEXT NOT NULL DEFAULT '';
 UPDATE note SET created_at = updated_at;
+";
+/// Из версии 3 в 4. До неё заметки между проектами не переносили.
+const ADD_BASE_PROJECT: &str = "
+ALTER TABLE note ADD COLUMN base_project BLOB;
+UPDATE note SET base_project = project WHERE server_id IS NOT NULL;
 ";
 const SCHEMA: &str = "
 CREATE TABLE project (
@@ -76,6 +81,7 @@ CREATE TABLE note (
     version INTEGER NOT NULL DEFAULT 0,
     base_title TEXT NOT NULL DEFAULT '',
     base_text TEXT NOT NULL DEFAULT '',
+    base_project BLOB,
     base_category BLOB,
     base_pinned INTEGER NOT NULL DEFAULT 0,
     dirty INTEGER NOT NULL DEFAULT 0,
@@ -280,6 +286,23 @@ fn sort_key(name: &str) -> String {
     name.to_lowercase().replace('ё', "е")
 }
 
+/// Части запроса и нужны ли они в заметке.
+fn search_terms(query: &str) -> Vec<(String, bool)> {
+    let mut terms = Vec::new();
+    for (i, part) in sort_key(query).split('"').enumerate() {
+        if i % 2 == 1 {
+            terms.push((part.trim().to_owned(), true));
+            continue;
+        }
+        terms.extend(part.split_whitespace().map(|word| match word.strip_prefix('-') {
+            Some(word) => (word.to_owned(), false),
+            None => (word.to_owned(), true),
+        }));
+    }
+    terms.retain(|(term, _)| !term.is_empty());
+    terms
+}
+
 pub(crate) fn image_type(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
@@ -374,8 +397,9 @@ impl Store {
         if version < SCHEMA_VERSION {
             let steps = match version {
                 0 => &[SCHEMA][..],
-                1 => &[ADD_SORT, ADD_PINNED],
-                _ => &[ADD_PINNED],
+                1 => &[ADD_SORT, ADD_PINNED, ADD_BASE_PROJECT],
+                2 => &[ADD_PINNED, ADD_BASE_PROJECT],
+                _ => &[ADD_BASE_PROJECT],
             };
             for step in steps {
                 tx.execute_batch(step)?;
@@ -405,20 +429,24 @@ impl Store {
     }
 
     pub fn create_project(&self, name: &str) -> Result<Id> {
+        self.add_project(name, DEFAULT_COLOR)
+    }
+
+    pub fn add_project(&self, name: &str, color: &str) -> Result<Id> {
         let id = Id::new_v4();
         self.conn.execute(
             "INSERT INTO project (id, name, color, icon, description, dirty)
              VALUES (?, ?, ?, '', '', 1)",
-            params![id, name, DEFAULT_COLOR],
+            params![id, name, color],
         )?;
         Ok(id)
     }
 
-    pub fn rename_project(&self, id: Id, name: &str) -> Result<()> {
+    pub fn edit_project(&self, id: Id, name: &str, color: &str) -> Result<()> {
         changed(self.conn.execute(
-            "UPDATE project SET name = ?2, dirty = 1, rev = rev + 1, error = NULL
+            "UPDATE project SET name = ?2, color = ?3, dirty = 1, rev = rev + 1, error = NULL
              WHERE id = ?1 AND NOT deleted",
-            params![id, name],
+            params![id, name, color],
         )?)
     }
 
@@ -541,6 +569,30 @@ impl Store {
         Ok(list)
     }
 
+    /// Заметки всех проектов, где есть все слова запроса. «"фраза"» ищется целиком,
+    /// «-слово» исключает. Сначала совпадения в заголовке, затем недавно изменённые.
+    pub fn search(&self, query: &str) -> Result<Vec<NoteInfo>> {
+        let terms = search_terms(query);
+        if !terms.iter().any(|(_, wanted)| *wanted) {
+            return Ok(Vec::new());
+        }
+        let mut query = self.conn.prepare_cached(&format!(
+            "SELECT {NOTE_INFO}, text FROM note WHERE NOT deleted ORDER BY updated_at DESC, id"
+        ))?;
+        let rows = query.query_map([], |r| Ok((note_info(r)?, r.get::<_, String>(9)?)))?;
+        let (mut first, mut rest) = (Vec::new(), Vec::new());
+        for row in rows {
+            let (info, text) = row?;
+            let (title, text) = (sort_key(&info.title), sort_key(&text));
+            if terms.iter().all(|(t, wanted)| (title.contains(t) || text.contains(t)) == *wanted) {
+                let in_title = terms.iter().all(|(t, wanted)| !wanted || title.contains(t));
+                if in_title { &mut first } else { &mut rest }.push(info);
+            }
+        }
+        first.append(&mut rest);
+        Ok(first)
+    }
+
     pub fn note(&self, id: Id) -> Result<Option<Note>> {
         let mut query = self.conn.prepare_cached(&format!(
             "SELECT {NOTE_INFO}, text FROM note WHERE id = ? AND NOT deleted"
@@ -649,11 +701,15 @@ impl Store {
         Ok(id)
     }
 
-    pub fn move_note(&self, id: Id, category: Option<Id>) -> Result<()> {
+    /// Категория должна быть из того же проекта.
+    pub fn move_note(&self, id: Id, project: Id, category: Option<Id>) -> Result<()> {
         changed(self.conn.execute(
-            "UPDATE note SET category = ?2, dirty = 1, rev = rev + 1, error = NULL
-             WHERE id = ?1 AND NOT deleted",
-            params![id, category],
+            "UPDATE note SET project = ?2, category = ?3, dirty = 1, rev = rev + 1, error = NULL
+             WHERE id = ?1 AND NOT deleted
+               AND EXISTS (SELECT 1 FROM project WHERE id = ?2 AND NOT deleted)
+               AND (?3 IS NULL OR EXISTS
+                 (SELECT 1 FROM category WHERE id = ?3 AND project = ?2 AND NOT deleted))",
+            params![id, project, category],
         )?)
     }
 
@@ -696,6 +752,30 @@ impl Store {
             params![id, note, filename, image_type(bytes)],
         )?;
         Ok(id)
+    }
+
+    /// Картинка, которую уже загрузили на сервер: отправлять её не нужно.
+    pub fn remember_image(&self, note: Id, server: Id, filename: &str, bytes: &[u8]) -> Result<()> {
+        self.write_file(server, bytes)?;
+        self.conn.execute(
+            "INSERT INTO attachment (id, server_id, note, filename, content_type)
+             VALUES (?1, ?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET state = 1",
+            params![server, note, filename, image_type(bytes)],
+        )?;
+        Ok(())
+    }
+
+    /// Картинку удалили на сервере.
+    pub fn forget_image(&self, server: Id) -> Result<()> {
+        self.conn.execute("DELETE FROM attachment WHERE server_id = ?", [server])?;
+        Ok(())
+    }
+
+    /// Под каким id заметка известна серверу. `None`, пока её туда не отправили.
+    pub fn server_note(&self, id: Id) -> Result<Option<Id>> {
+        let mut query =
+            self.conn.prepare_cached("SELECT server_id FROM note WHERE id = ? AND NOT deleted")?;
+        Ok(query.query_row([id], |r| r.get(0)).optional()?.flatten())
     }
 
     /// Принимает и локальный, и серверный id: в тексте может быть любой из них.

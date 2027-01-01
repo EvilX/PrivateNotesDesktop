@@ -1,9 +1,12 @@
 //! Небольшие диалоги и контекстные меню.
 
+use crate::tabs::color_dot;
 use crate::tr;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use private_notes_core::store::{Category, Id, check_place};
+use private_notes_core::store::{Category, Id, Project, check_place};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 fn dialog(heading: &str, body: Option<&str>, ok: &str) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::new(Some(heading), body);
@@ -25,10 +28,81 @@ pub fn ask_name(
     initial: &str,
     action: impl Fn(&str) + 'static,
 ) {
+    let entry = name_entry(initial);
+    name_dialog(parent, heading, &entry, &entry, move |name| action(name));
+}
+
+/// Цвета проектов, как в веб-клиенте.
+pub const COLORS: [&str; 9] = [
+    "#1C71D8", "#2190A4", "#3A944A", "#C88800", "#ED5B00", "#E62D42", "#D56199", "#9141AC",
+    "#6F8396",
+];
+
+/// Спрашивает имя и цвет проекта. Без `current` — для нового.
+pub fn ask_project(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    current: Option<(&str, &str)>,
+    action: impl Fn(&str, &str) + 'static,
+) {
+    let (name, color) = current.unwrap_or(("", COLORS[0]));
+    let color = color.to_uppercase();
+    let mut colors: Vec<String> = COLORS.iter().map(|c| (*c).to_owned()).collect();
+    if !colors.contains(&color) {
+        colors.insert(0, color.clone());
+    }
+    let entry = name_entry(name);
+    let palette = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .max_children_per_line(5)
+        .min_children_per_line(5)
+        .css_classes(["colors"])
+        .build();
+    palette.update_property(&[gtk::accessible::Property::Label(tr!("Color", "Цвет"))]);
+    let chosen = Rc::new(RefCell::new(color.clone()));
+    let mut group: Option<gtk::ToggleButton> = None;
+    for value in colors {
+        let Ok(rgba) = gdk::RGBA::parse(&value) else { continue };
+        let button = gtk::ToggleButton::builder()
+            .child(&color_dot(rgba, 22))
+            .tooltip_text(&value)
+            .active(value == color)
+            .halign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        button.update_property(&[gtk::accessible::Property::Label(&value)]);
+        button.set_group(group.as_ref());
+        let chosen = chosen.clone();
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                chosen.replace(value.clone());
+            }
+        });
+        let child = gtk::FlowBoxChild::builder().child(&button).focusable(false).build();
+        palette.append(&child);
+        group = Some(button);
+    }
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.append(&entry);
+    content.append(&palette);
+    name_dialog(parent, heading, &entry, &content, move |name| action(name, &chosen.borrow()));
+}
+
+fn name_entry(initial: &str) -> gtk::Entry {
     let entry = gtk::Entry::builder().text(initial).max_length(200).activates_default(true).build();
     entry.update_property(&[gtk::accessible::Property::Label(tr!("Name", "Название"))]);
+    entry
+}
+
+fn name_dialog(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    entry: &gtk::Entry,
+    content: &impl IsA<gtk::Widget>,
+    action: impl Fn(&str) + 'static,
+) {
     let dialog = dialog(heading, None, tr!("Save", "Сохранить"));
-    dialog.set_extra_child(Some(&entry));
+    dialog.set_extra_child(Some(content));
     dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
     let check = {
         let dialog = dialog.downgrade();
@@ -38,10 +112,25 @@ pub fn ask_name(
             }
         }
     };
-    check(&entry);
+    check(entry);
     entry.connect_changed(check);
-    dialog.set_focus(Some(&entry));
+    dialog.set_focus(Some(entry));
+    let entry = entry.clone();
     on_ok(&dialog, move || action(entry.text().trim()));
+    dialog.present(Some(parent));
+}
+
+/// Вопрос о действии, которое можно отменить.
+pub fn ask(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    body: &str,
+    ok: &str,
+    action: impl Fn() + 'static,
+) {
+    let dialog = dialog(heading, Some(body), ok);
+    dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    on_ok(&dialog, action);
     dialog.present(Some(parent));
 }
 
@@ -73,15 +162,60 @@ pub fn category_paths(categories: &[Category]) -> Vec<(Id, String)> {
     out
 }
 
-pub fn choose_category(
+/// Категории с полными именами, первой идёт «Без категории».
+type Places = Vec<(Option<Id>, String)>;
+
+/// Спрашивает проект и категорию в нём. `places` — все проекты с их категориями.
+pub fn choose_note_place(
     parent: &impl IsA<gtk::Widget>,
-    categories: &[Category],
-    current: Option<Id>,
-    action: impl Fn(Option<Id>) + 'static,
+    places: Vec<(Project, Vec<Category>)>,
+    (project, category): (Id, Option<Id>),
+    action: impl Fn(Id, Option<Id>) + 'static,
 ) {
-    let mut options = vec![(None, tr!("No Category", "Без категории").to_owned())];
-    options.extend(category_paths(categories).into_iter().map(|(id, path)| (Some(id), path)));
-    choose_place(parent, tr!("Move Note", "Переместить заметку"), options, current, action);
+    let names: Vec<&str> = places.iter().map(|(project, _)| project.name.as_str()).collect();
+    let projects = adw::ComboRow::builder()
+        .title(tr!("Project", "Проект"))
+        .model(&gtk::StringList::new(&names))
+        .build();
+    let categories = adw::ComboRow::builder().title(tr!("Category", "Категория")).build();
+    let options: Rc<Vec<(Id, Places)>> = Rc::new(
+        places
+            .iter()
+            .map(|(project, categories)| {
+                let mut options = vec![(None, tr!("No Category", "Без категории").to_owned())];
+                let paths = category_paths(categories).into_iter();
+                options.extend(paths.map(|(id, path)| (Some(id), path)));
+                (project.id, options)
+            })
+            .collect(),
+    );
+    let fill = {
+        let (options, categories) = (options.clone(), categories.clone());
+        move |row: &adw::ComboRow| {
+            let Some((id, options)) = options.get(row.selected() as usize) else { return };
+            let names: Vec<&str> = options.iter().map(|(_, name)| name.as_str()).collect();
+            categories.set_model(Some(&gtk::StringList::new(&names)));
+            let current = options.iter().position(|(c, _)| *id == project && *c == category);
+            categories.set_selected(current.unwrap_or(0) as u32);
+        }
+    };
+    projects.set_selected(options.iter().position(|(id, _)| *id == project).unwrap_or(0) as u32);
+    fill(&projects);
+    projects.connect_selected_notify(fill);
+    let group = adw::PreferencesGroup::new();
+    group.add(&projects);
+    group.add(&categories);
+    let heading = tr!("Move Note", "Переместить заметку");
+    let dialog = dialog(heading, None, tr!("Move", "Переместить"));
+    dialog.set_extra_child(Some(&group));
+    dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    on_ok(&dialog, move || {
+        let Some((project, options)) = options.get(projects.selected() as usize) else { return };
+        if let Some((category, _)) = options.get(categories.selected() as usize) {
+            action(*project, *category);
+        }
+    });
+    dialog.present(Some(parent));
 }
 
 /// Куда можно вложить категорию `id`.

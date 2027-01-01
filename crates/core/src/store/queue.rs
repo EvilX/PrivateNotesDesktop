@@ -103,7 +103,7 @@ fn forget_note(tx: &Transaction, id: Id) -> Result<()> {
     tx.execute("UPDATE attachment SET server_id = NULL WHERE note = ?", [id])?;
     tx.execute(
         "UPDATE note SET server_id = NULL, version = 0, base_title = '', base_text = '',
-         base_category = NULL, base_pinned = 0, text = ?2, dirty = 1, error = NULL WHERE id = ?1",
+         base_project = NULL, base_category = NULL, base_pinned = 0, text = ?2, dirty = 1, error = NULL WHERE id = ?1",
         params![id, text],
     )?;
     Ok(())
@@ -214,7 +214,7 @@ impl Store {
             .query_row(
                 "SELECT n.server_id, n.version, n.rev, p.server_id, c.server_id, n.title, n.text,
                    n.pinned, n.category IS NOT n.base_category, n.base_title, n.base_text,
-                   n.base_pinned
+                   n.base_pinned, n.project IS NOT n.base_project
                  FROM note n JOIN project p ON p.id = n.project
                  LEFT JOIN category c ON c.id = n.category
                  WHERE n.id = ? AND n.dirty AND NOT n.deleted AND p.server_id IS NOT NULL
@@ -228,7 +228,7 @@ impl Store {
                         text: r.get(6)?,
                         pinned: r.get(7)?,
                     };
-                    let moved: bool = r.get(8)?;
+                    let moved: (bool, bool) = (r.get(12)?, r.get(8)?);
                     let (title, text, pinned): (String, String, bool) =
                         (r.get(9)?, r.get(10)?, r.get(11)?);
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, fields, moved, title, text, pinned))
@@ -239,8 +239,11 @@ impl Store {
             return Ok(None);
         };
         fields.text = resolve_images(&self.conn, id, &fields.text)?;
+        let (new_project, new_category) = moved;
         let mut patch = NotePatch {
-            category: moved.then_some(fields.category),
+            project: new_project.then_some(fields.project),
+            // Без категории сервер при смене проекта оставил бы заметку вне категорий.
+            category: (new_project || new_category).then_some(fields.category),
             title: (fields.title != title).then(|| fields.title.clone()),
             text: (fields.text != text).then(|| fields.text.clone()),
             pinned: (fields.pinned != pinned).then_some(fields.pinned),
@@ -316,13 +319,14 @@ impl Store {
 
     pub(crate) fn note_sent(&self, id: Id, sent: &RNote, rev: i64) -> Result<()> {
         let tx = self.write()?;
+        let project = local_id(&tx, Table::Project, sent.info.project)?;
         let category = match sent.info.category {
             Some(server) => local_id(&tx, Table::Category, server)?,
             None => None,
         };
         tx.execute(
             "UPDATE note SET server_id = ?2, version = ?3, base_title = ?4, base_text = ?5,
-             base_category = ?6, sort = ?7, base_pinned = ?10, error = NULL,
+             base_project = ?12, base_category = ?6, sort = ?7, base_pinned = ?10, error = NULL,
              created_at = ifnull(nullif(?11, ''), created_at),
              text = iif(rev = ?9, ?5, text), updated_at = iif(rev = ?9, ?8, updated_at),
              dirty = (rev != ?9)
@@ -338,7 +342,8 @@ impl Store {
                 sent.info.updated_at,
                 rev,
                 sent.info.pinned,
-                sent.info.created_at
+                sent.info.created_at,
+                project
             ],
         )?;
         Ok(tx.commit()?)
@@ -429,7 +434,9 @@ impl Store {
     pub(crate) fn undelete(&self, id: Id) -> Result<()> {
         self.conn.execute(
             "UPDATE note SET deleted = 0, dirty = 0, title = base_title, text = base_text,
-             pinned = base_pinned, category = (SELECT id FROM category WHERE id = base_category) WHERE id = ?",
+             pinned = base_pinned,
+             project = coalesce((SELECT id FROM project WHERE id = base_project), project),
+             category = (SELECT id FROM category WHERE id = base_category) WHERE id = ?",
             [id],
         )?;
         Ok(())
@@ -510,9 +517,10 @@ impl Store {
             dirty: bool,
             title: String,
             text: String,
-            category: Option<Id>,
+            place: (Id, Option<Id>),
             base_title: String,
             base_text: String,
+            base_project: Option<Id>,
             base_category: Option<Id>,
             pinned: bool,
             base_pinned: bool,
@@ -520,7 +528,7 @@ impl Store {
         let local = tx
             .query_row(
                 "SELECT id, dirty, title, text, category, base_title, base_text, base_category,
-                   pinned, base_pinned
+                   pinned, base_pinned, project, base_project
                  FROM note WHERE server_id = ?",
                 [info.id],
                 |r| {
@@ -529,9 +537,10 @@ impl Store {
                         dirty: r.get(1)?,
                         title: r.get(2)?,
                         text: r.get(3)?,
-                        category: r.get(4)?,
+                        place: (r.get(10)?, r.get(4)?),
                         base_title: r.get(5)?,
                         base_text: r.get(6)?,
+                        base_project: r.get(11)?,
                         base_category: r.get(7)?,
                         pinned: r.get(8)?,
                         base_pinned: r.get(9)?,
@@ -545,8 +554,8 @@ impl Store {
                 tx.execute(
                     "INSERT INTO note (id, server_id, project, category, title, text, sort,
                        updated_at, version, base_title, base_text, base_category, pinned,
-                       base_pinned, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?6, ?4, ?10, ?10, ?11)",
+                       base_pinned, created_at, base_project)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?5, ?6, ?4, ?10, ?10, ?11, ?3)",
                     params![
                         id,
                         info.id,
@@ -577,27 +586,29 @@ impl Store {
                 if changed_here && changed_there && !equals(&info.title, &remote.text) {
                     self.copy_note(&tx, local.id, &local.title, &local.text, suffix)?;
                 }
-                let moved = local.dirty && local.category != local.base_category;
+                let base = (local.base_project.unwrap_or(local.place.0), local.base_category);
+                let moved = local.dirty && local.place != base;
                 let title = if keep_mine || same(&local.title, &info.title) {
                     &local.title
                 } else {
                     &info.title
                 };
                 let text = if keep_mine { &local.text } else { &remote.text };
-                let place = if moved { local.category } else { category };
+                let place = if moved { local.place } else { (project, category) };
                 let pin_changed = local.dirty && local.pinned != local.base_pinned;
                 let pinned = if pin_changed { local.pinned } else { info.pinned };
-                let dirty = keep_mine || place != category || pinned != info.pinned;
+                let dirty = keep_mine || place != (project, category) || pinned != info.pinned;
                 tx.execute(
                     "UPDATE note SET project = ?2, category = ?3, title = ?4, text = ?5, sort = ?6,
                      updated_at = ?7, version = ?8, base_title = ?9, base_text = ?10,
                      base_category = ?11, dirty = ?12, pinned = ?13, base_pinned = ?14,
-                     created_at = ifnull(nullif(?15, ''), created_at), rev = rev + 1, error = NULL
+                     created_at = ifnull(nullif(?15, ''), created_at), base_project = ?16,
+                     rev = rev + 1, error = NULL
                      WHERE id = ?1",
                     params![
                         local.id,
-                        project,
-                        place,
+                        place.0,
+                        place.1,
                         title,
                         text,
                         info.sort,
@@ -609,7 +620,8 @@ impl Store {
                         dirty,
                         pinned,
                         info.pinned,
-                        info.created_at
+                        info.created_at,
+                        project
                     ],
                 )?;
                 local.id
@@ -793,17 +805,18 @@ impl Store {
         let Some(id) = local_id(&tx, Table::Project, server_id)? else {
             return Ok(());
         };
+        // Перенесённая сюда заметка на сервере цела: она осталась в прежнем проекте.
         let unsent = tx
             .prepare(
-                "SELECT n.id FROM note n JOIN project p ON p.id = n.project
+                "SELECT n.id, n.server_id IS NOT NULL AND n.base_project IS NOT p.id FROM note n JOIN project p ON p.id = n.project
                  WHERE p.id = ? AND n.dirty AND NOT n.deleted AND NOT p.deleted",
             )?
-            .query_map([id], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<Id>>>()?;
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(Id, bool)>>>()?;
         if unsent.is_empty() {
             tx.execute("DELETE FROM project WHERE id = ?", [id])?;
         } else {
-            for note in unsent {
+            for (note, _) in unsent.into_iter().filter(|(_, alive)| !alive) {
                 forget_note(&tx, note)?;
             }
             tx.execute("DELETE FROM note WHERE project = ? AND (deleted OR NOT dirty)", [id])?;
