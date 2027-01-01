@@ -15,6 +15,17 @@
   <url type="homepage">https://github.com/EvilX/PrivateNotesDesktop</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.7.0" date="2027-01-02">
+      <description>
+        <ul>
+          <li>Image sizes: small, medium, full width or any width in Markdown</li>
+          <li>Move a category with its notes to another project (needs an updated server)</li>
+          <li>Public links of all notes in the account (needs an updated server)</li>
+          <li>Projects open where you left them, move dialogs remember the last place</li>
+          <li>New icon</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.0" date="2027-01-01">
       <description>
         <ul>

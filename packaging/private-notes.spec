@@ -3,7 +3,7 @@
 %global app_id io.github.evilx.PrivateNotes
 
 Name:           private-notes
-Version:        0.5.0
+Version:        0.7.0
 Release:        1%{?dist}
 Summary:        Notes on your own server, available offline
 License:        Apache-2.0
@@ -61,6 +61,13 @@ cargo test --release --offline --locked -p private-notes-core
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Sat Jan 02 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 0.7.0-1
+- Image sizes: small, medium, full width or any width in Markdown
+- Move a category with its notes to another project (needs an updated server)
+- Public links of all notes in the account (needs an updated server)
+- Projects open where you left them, move dialogs remember the last place
+- New icon
+
 * Fri Jan 01 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 0.5.0-1
 - Trash for deleted notes and files (needs an updated server)
 - Attachments panel: insert, save and move files between notes
