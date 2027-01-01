@@ -3,7 +3,7 @@
 %global app_id io.github.evilx.PrivateNotes
 
 Name:           private-notes
-Version:        0.7.0
+Version:        1.0.0
 Release:        1%{?dist}
 Summary:        Notes on your own server, available offline
 License:        Apache-2.0
@@ -62,6 +62,13 @@ cargo test --release --offline --locked -p private-notes-core
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Sat Jan 02 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 1.0.0-1
+- Quick notes: private-notes --quick opens a small window in a corner or the center
+- Drag attachments into the text or onto another note
+- Files are downloaded only when opened; the cache can be cleared in settings
+- How often to check the server, and whether to sync at start
+- Last sync time in the status bar, larger line height in the editor
+
 * Sat Jan 02 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 0.7.0-1
 - Image sizes: small, medium, full width or any width in Markdown
 - Move a category with its notes to another project (needs an updated server)

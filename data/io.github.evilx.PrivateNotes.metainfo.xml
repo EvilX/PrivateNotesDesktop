@@ -15,6 +15,17 @@
   <url type="homepage">https://github.com/EvilX/PrivateNotesDesktop</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.0.0" date="2027-01-02">
+      <description>
+        <ul>
+          <li>Quick notes: private-notes --quick opens a small window in a corner or the center</li>
+          <li>Drag attachments into the text or onto another note</li>
+          <li>Files are downloaded only when opened; the cache can be cleared in settings</li>
+          <li>How often to check the server, and whether to sync at start</li>
+          <li>Last sync time in the status bar, larger line height in the editor</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.0" date="2027-01-02">
       <description>
         <ul>
