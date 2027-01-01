@@ -1,8 +1,9 @@
 //! Кнопки оформления.
 
 use super::Editor;
-use super::buffer::RichBuffer;
+use super::buffer::{RichBuffer, heading_scale};
 use crate::tr;
+use gtk::pango;
 use gtk::prelude::*;
 use private_notes_core::markdown::Kind;
 use std::cell::Cell;
@@ -18,7 +19,8 @@ pub struct Toolbar {
     updating: Rc<Cell<bool>>,
 }
 
-const HEADINGS: u32 = 6;
+/// Более мелкие заголовки из чужих заметок сохраняются, но выбрать их нельзя.
+const HEADINGS: u32 = 3;
 
 fn kind_of(index: u32) -> Kind {
     match index {
@@ -26,6 +28,56 @@ fn kind_of(index: u32) -> Kind {
         i if i <= HEADINGS => Kind::Heading(i as u8),
         _ => Kind::Code { lang: String::new() },
     }
+}
+
+/// Пункты меню выглядят так же, как абзацы этого вида в тексте.
+fn preview(kinds: &gtk::DropDown) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    let kinds = kinds.downgrade();
+    factory.connect_setup(move |_, item| {
+        let (Some(item), Some(kinds)) = (item.downcast_ref::<gtk::ListItem>(), kinds.upgrade())
+        else {
+            return;
+        };
+        let label = gtk::Label::builder().xalign(0.0).hexpand(true).build();
+        let check = gtk::Image::from_icon_name("object-select-symbolic");
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        row.append(&label);
+        row.append(&check);
+        item.set_child(Some(&row));
+        let mark = {
+            let (kinds, item) = (kinds.downgrade(), item.downgrade());
+            move || {
+                if let (Some(kinds), Some(item)) = (kinds.upgrade(), item.upgrade()) {
+                    let on = kinds.selected() == item.position();
+                    check.set_opacity(if on { 1.0 } else { 0.0 });
+                }
+            }
+        };
+        item.connect_position_notify({
+            let mark = mark.clone();
+            move |_| mark()
+        });
+        kinds.connect_selected_notify(move |_| mark());
+    });
+    factory.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
+        let label = item.child().and_then(|row| row.first_child()).and_downcast::<gtk::Label>();
+        let name = item.item().and_downcast::<gtk::StringObject>();
+        let (Some(label), Some(name)) = (label, name) else { return };
+        label.set_label(&name.string());
+        let style = pango::AttrList::new();
+        match kind_of(item.position()) {
+            Kind::Heading(level) => {
+                style.insert(pango::AttrFloat::new_scale(heading_scale(level)));
+                style.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
+            }
+            Kind::Code { .. } => style.insert(pango::AttrString::new_family("monospace")),
+            _ => {}
+        }
+        label.set_attributes(Some(&style));
+    });
+    factory
 }
 
 fn item(number: Option<u64>, checked: Option<bool>) -> Kind {
@@ -43,6 +95,7 @@ impl Toolbar {
         names.push(tr!("Code Block", "Блок кода").into());
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let kinds = gtk::DropDown::from_strings(&names);
+        kinds.set_list_factory(Some(&preview(&kinds)));
         kinds.set_tooltip_text(Some(tr!("Paragraph Style", "Вид абзаца")));
         kinds.connect_selected_notify({
             let (editor, updating) = (editor.clone(), updating.clone());
@@ -169,7 +222,7 @@ impl Toolbar {
         self.updating.set(true);
         let kind = rich.current_kind();
         self.kinds.set_selected(match &kind {
-            Kind::Heading(level) => *level as u32,
+            Kind::Heading(level) => (*level as u32).min(HEADINGS),
             Kind::Code { .. } | Kind::Raw => HEADINGS + 1,
             _ => 0,
         });

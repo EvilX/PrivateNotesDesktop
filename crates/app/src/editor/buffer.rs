@@ -66,6 +66,11 @@ fn parse_kind(name: &str) -> Option<Kind> {
     })
 }
 
+/// Во сколько раз заголовок крупнее обычного текста.
+pub fn heading_scale(level: u8) -> f64 {
+    [1.8, 1.5, 1.25, 1.1, 1.0, 0.9][(level as usize - 1).min(5)]
+}
+
 fn is_plain(kind: &Kind) -> bool {
     matches!(kind, Kind::Code { .. } | Kind::Raw)
 }
@@ -78,7 +83,7 @@ fn tag(buffer: &gtk::TextBuffer, name: &str) -> gtk::TextTag {
     let tag = gtk::TextTag::new(Some(name));
     match parse_kind(name) {
         Some(Kind::Heading(level)) => {
-            tag.set_scale([1.8, 1.5, 1.25, 1.1, 1.0, 0.9][(level as usize - 1).min(5)]);
+            tag.set_scale(heading_scale(level));
             tag.set_weight(700);
             tag.set_pixels_above_lines(12);
         }

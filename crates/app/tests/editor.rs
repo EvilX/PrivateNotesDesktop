@@ -428,3 +428,12 @@ fn remote_update_keeps_the_scroll() {
     assert!(f.editor.top_line().abs_diff(before) <= 1, "{before} → {}", f.editor.top_line());
     window.destroy();
 }
+
+/// Заголовок мельче третьего выбрать нельзя, но в чужой заметке он сохраняется.
+#[gtk::test]
+fn small_headings_are_kept() {
+    let f = Fixture::new("##### мелкий\n\nx\n");
+    f.after("мелкий");
+    f.typed("!");
+    assert_eq!(f.saved(), "##### мелкий!\n\nx\n");
+}
