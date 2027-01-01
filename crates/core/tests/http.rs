@@ -534,3 +534,56 @@ fn moving_to_a_project_sends_both_places() {
     let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
     assert_eq!(body, json!({"version": 3, "project": B, "category": null}));
 }
+
+#[test]
+fn trash_requests() {
+    let site = site(|call, _| {
+        let note = json!({"id": A, "project": B, "category": null, "title": "t", "sort": 0,
+            "version": 1, "updated_at": "", "text": "", "attachments": []});
+        let file = json!({"id": A, "filename": "f", "content_type": "x/y", "size": 3,
+            "is_image": false, "url": "/f", "note": B});
+        let (at, place) = ("2027-01-01T00:00:00Z", "Дом / Кухня");
+        let page = |item: Value| json!({"count": 1, "next": null, "results": [item]});
+        match (call.method.as_str(), call.url.split('?').next().unwrap()) {
+            ("GET", "/api/v1/trash/notes") => reply(
+                200,
+                page(json!({"id": A, "title": "t", "deleted_at": at, "place": place,
+                    "place_exists": true})),
+            ),
+            ("GET", _) => reply(
+                200,
+                page(json!({"id": A, "filename": "f", "content_type": "x/y", "size": 3,
+                    "is_image": false, "deleted_at": at, "place": "", "place_exists": false})),
+            ),
+            ("POST", url) if url.contains("notes") => reply(200, note),
+            ("POST" | "PATCH", _) => reply(200, file),
+            _ => Reply(204, String::new(), vec![]),
+        }
+    });
+    let (remote, _) = remote(&site);
+    let (a, b) = (A.parse().unwrap(), B.parse().unwrap());
+    let notes = remote.trashed_notes().unwrap();
+    assert!(notes[0].place == "Дом / Кухня" && notes[0].place_exists);
+    assert!(!remote.trashed_files().unwrap()[0].place_exists);
+    assert_eq!(remote.restore_note(a, None).unwrap().info.project, b);
+    remote.restore_note(a, Some((b, None))).unwrap();
+    assert_eq!(remote.restore_file(a, None).unwrap().note, Some(b));
+    remote.restore_file(a, Some(b)).unwrap();
+    remote.move_attachment(a, b).unwrap();
+    remote.erase_note(Some(a)).unwrap();
+    remote.erase_note(None).unwrap();
+    remote.erase_file(Some(a)).unwrap();
+    remote.erase_file(None).unwrap();
+    let calls = site.calls.lock().unwrap();
+    let body = |i: usize| serde_json::from_slice::<Value>(&calls[i].body).unwrap();
+    assert!(calls[2].is("POST", &format!("/api/v1/trash/notes/{A}/restore")));
+    assert_eq!(body(2), json!({}));
+    assert_eq!(body(3), json!({"project": B, "category": null}));
+    assert!(calls[4].is("POST", &format!("/api/v1/trash/files/{A}/restore")));
+    assert_eq!((body(4), body(5)), (json!({}), json!({"note": B})));
+    assert!(calls[6].is("PATCH", &format!("/api/v1/attachments/{A}")));
+    assert!(calls[7].is("DELETE", &format!("/api/v1/trash/notes/{A}")));
+    assert!(calls[8].is("DELETE", "/api/v1/trash/notes"));
+    assert!(calls[9].is("DELETE", &format!("/api/v1/trash/files/{A}")));
+    assert!(calls[10].is("DELETE", "/api/v1/trash/files"));
+}

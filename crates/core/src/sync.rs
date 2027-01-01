@@ -122,6 +122,10 @@ impl Cycle<'_> {
         for id in self.store.notes_to_send()? {
             self.push_note(id)?;
         }
+        // В корзину должно попасть то, что было в заметке перед удалением.
+        for id in self.store.deleted_edits()? {
+            self.push_note(id)?;
+        }
         // Удаления последними: заметку могли вынести из удаляемой категории.
         // Возвращённая категория открывает удаления внутри себя.
         loop {
@@ -136,7 +140,7 @@ impl Cycle<'_> {
     }
 
     /// Есть ли на сервере внутри удаляемого заметки, которых здесь не видели или
-    /// видели старее. Сервер удаляет вместе с содержимым, и вернуть его нельзя.
+    /// видели старее. Сервер удаляет вместе с содержимым, а вернуть можно только заметки.
     fn has_foreign_changes(&self, table: Table, id: Id, server: ServerId) -> Result<bool> {
         let inside: Box<dyn Fn(&RNoteInfo) -> bool> = match table {
             Table::Project => Box::new(move |n| n.project == server),
@@ -261,6 +265,8 @@ impl Cycle<'_> {
                         continue;
                     }
                 }
+                // Дальше решит отправка удалений.
+                Err(_) if note.deleted => return Ok(()),
                 Err(Refusal::Conflict) => {
                     let Some(server) = note.server_id else {
                         return Ok(());

@@ -235,19 +235,84 @@ fn failed_list_can_be_retried() {
     assert!(wait(|| shows(&dialog, "No links yet")));
 }
 
+/// Список следует за заметкой, число и объём сообщаются кнопке над ней.
 #[gtk::test]
-fn files_are_listed() {
-    let (base, _) = serve(|_, _| {
+fn attachments_follow_the_note() {
+    use private_notes::files::{FileEvent, Files};
+    const OTHER: &str = "0199f000-0000-7000-8000-000000000002";
+    let (base, calls) = serve(|call, _| {
+        let files = match call.ends_with(OTHER) {
+            true => json!([]),
+            false => json!([{"id": ID, "filename": "a <b>.pdf", "content_type": "application/pdf",
+                "size": 2048, "is_image": false, "url": "/x"}]),
+        };
         let info = json!({"id": ID, "project": ID, "category": null, "title": "t", "sort": 0,
-            "version": 1, "updated_at": "", "text": "", "attachments": [
-            {"id": ID, "filename": "a <b>.pdf", "content_type": "application/pdf",
-             "size": 2048, "is_image": false, "url": "/x"}]});
+            "version": 1, "updated_at": "", "text": "", "attachments": files});
         (200, info)
     });
     let window = window("Files");
-    let dialog = files::show(&window, remote(base), ID.parse().unwrap(), |_| (), |_| ());
-    assert!(wait(|| shows(&dialog, "a <b>.pdf")));
-    assert!(button(&dialog, "Add File…").is_some());
+    let counts = Rc::new(RefCell::new(Vec::new()));
+    let log = counts.clone();
+    let files = Files::new(move |event| {
+        if let FileEvent::Count(count) = event {
+            log.borrow_mut().push(count);
+        }
+    });
+    window.set_content(Some(files.widget()));
+    let add = || button(files.widget(), "Attach Files…").unwrap();
+    files.follow(None, None, 0, false);
+    assert!(shows(files.widget(), "There is no connection") && !add().is_sensitive());
+
+    let remote = remote(base);
+    files.follow(Some(remote.clone()), None, 0, false);
+    assert!(shows(files.widget(), "not on the server yet") && !add().is_sensitive());
+    files.follow(Some(remote.clone()), ID.parse().ok(), 0, false);
+    assert!(wait(|| shows(files.widget(), "a <b>.pdf") && shows(files.widget(), "2KB")));
+    assert!(add().is_sensitive());
+    assert_eq!(counts.borrow().last(), Some(&Some((1, 2048))));
+
+    // Без изменений повторного запроса нет, новая картинка на сервере его вызывает.
+    let asked = || calls.lock().unwrap().len();
+    files.follow(Some(remote.clone()), ID.parse().ok(), 0, false);
+    let later = Instant::now() + Duration::from_millis(500);
+    wait(|| Instant::now() > later);
+    assert_eq!(asked(), 1);
+    files.follow(Some(remote.clone()), ID.parse().ok(), 1, false);
+    assert!(wait(|| asked() == 2));
+
+    files.follow(Some(remote), OTHER.parse().ok(), 0, false);
+    assert!(!shows(files.widget(), "a <b>.pdf"));
+    assert_eq!(counts.borrow().last(), Some(&None));
+    assert!(wait(|| shows(files.widget(), "No attachments yet")));
+    assert_eq!(counts.borrow().last(), Some(&Some((0, 0))));
+}
+
+/// Занятое место в аккаунте. Старый сервер его не считает, тогда раздела нет.
+#[gtk::test]
+fn account_shows_used_space() {
+    for known in [true, false] {
+        let (base, _) = serve(move |call, _| match call {
+            "GET /me/storage" if known => (
+                200,
+                json!({"attachments": 1_572_864, "attachments_count": 3, "text": 2048,
+                    "notes_count": 12, "trash": 3072, "trash_count": 4}),
+            ),
+            "GET /me" => {
+                (200, json!({"email": "e", "two_factor_enabled": false, "recovery_codes_left": 0}))
+            }
+            "GET /me/sessions" => (200, json!([])),
+            _ => error(404, "not_found"),
+        });
+        let window = window(if known { "Space" } else { "OldServer" });
+        let dialog = account::show(&window, remote(base), || ());
+        if known {
+            assert!(wait(|| shows(&dialog, "1.5MB") && shows(&dialog, "2KB")));
+            assert!(shows(&dialog, "Files: 3") && shows(&dialog, "Notes: 12"));
+            assert!(shows(&dialog, "3KB") && shows(&dialog, "Notes and files: 4"));
+        } else {
+            assert!(wait(|| !shows(&dialog, "Space Used")));
+        }
+    }
 }
 
 #[gtk::test]
@@ -339,4 +404,155 @@ fn password_change_ends_the_session() {
     assert!(wait(|| ended.get()));
     let calls = calls.lock().unwrap();
     assert!(calls.iter().filter(|(call, _)| call == "POST /me/password").count() == 1);
+}
+
+const OTHER: &str = "0199f000-0000-7000-8000-000000000002";
+
+fn page(items: Value) -> (u16, Value) {
+    (200, json!({"count": items.as_array().unwrap().len(), "next": null, "results": items}))
+}
+
+fn file(name: &str) -> Value {
+    json!({"id": OTHER, "filename": name, "content_type": "x/y", "size": 2048,
+        "is_image": false, "url": "/x", "note": ID})
+}
+
+fn store() -> (tempfile::TempDir, Rc<private_notes_core::store::Store>) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Rc::new(private_notes_core::store::Store::open(dir.path()).unwrap());
+    (dir, store)
+}
+
+/// Заметка возвращается на место сразу, а если места нет — в выбранное.
+#[gtk::test]
+fn trash_restores_notes() {
+    use private_notes::trash::{self, Restored};
+    for exists in [true, false] {
+        // Корзина думает, что место есть, даже если его уже удалили.
+        let (base, calls) = serve(move |call, body| match call.split('?').next().unwrap() {
+            "GET /trash/notes" => page(json!([{"id": ID, "title": "Борщ <b>",
+                "deleted_at": "2027-01-01T10:00:00Z", "place": "Дом / Кухня", "place_exists": true}])),
+            "GET /trash/files" => page(json!([])),
+            "GET /projects" => page(json!([{"id": OTHER, "name": "Дача", "color": "#1C71D8",
+                "icon": "", "description": "", "sort": 10}])),
+            call if call.ends_with("/categories") => (
+                200,
+                json!([{"id": ID, "project": OTHER,
+                "parent": null, "name": "Полка", "color": "#1C71D8", "icon": "", "children": []}]),
+            ),
+            _ if !exists && body["project"].is_null() => error(409, "place_gone"),
+            _ => (
+                200,
+                json!({"id": ID, "project": OTHER, "category": null, "title": "t",
+                "sort": 0, "version": 1, "updated_at": "", "text": "", "attachments": []}),
+            ),
+        });
+        let window = window(if exists { "TrashNote" } else { "TrashPlace" });
+        let done = Rc::new(Cell::new(None));
+        let (result, (_dir, store)) = (done.clone(), store());
+        let trash = trash::show(&window, remote(base), store, move |restored| {
+            if let Restored::Note(id) = restored {
+                result.set(Some(id));
+            }
+        });
+        let dialog = trash.dialog.clone();
+        drop(trash);
+        assert!(wait(|| shows(&dialog, "Борщ <b>") && shows(&dialog, "Дом / Кухня")));
+        press(&dialog, "Restore");
+        if !exists {
+            assert!(wait(|| shows(&window, "Where to Restore the Note?")));
+            let question = window.visible_dialog().unwrap();
+            assert!(shows(&question, "Дача"));
+            let rows = all::<adw::ComboRow>(&question);
+            rows.iter().find(|r| r.title() == "Category").unwrap().set_selected(1);
+            press(&question, "Restore");
+        }
+        assert!(wait(|| done.get().is_some()), "{exists}");
+        assert_eq!(done.get().unwrap().to_string(), ID);
+        let last = calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last.0, format!("POST /trash/notes/{ID}/restore"));
+        let place = json!({"project": OTHER, "category": ID});
+        assert_eq!(last.1, if exists { json!({}) } else { place });
+    }
+}
+
+#[gtk::test]
+fn trash_is_emptied_after_a_question() {
+    let gone = Mutex::new(false);
+    let (base, calls) = serve(move |call, _| {
+        let mut gone = gone.lock().unwrap();
+        match call.split('?').next().unwrap() {
+            "GET /trash/files" if !*gone => page(json!([{"id": ID, "filename": "a.pdf",
+                "content_type": "x/y", "size": 2048, "is_image": false, "place": "Борщ",
+                "deleted_at": "2027-01-01T10:00:00Z", "place_exists": false}])),
+            "DELETE /trash/files" => {
+                *gone = true;
+                (204, Value::Null)
+            }
+            call if call.starts_with("DELETE") => (204, Value::Null),
+            _ => page(json!([])),
+        }
+    });
+    let window = window("TrashEmpty");
+    let (_dir, store) = store();
+    let trash = private_notes::trash::show(&window, remote(base), store, |_| ());
+    let dialog = trash.dialog.clone();
+    drop(trash);
+    let pages = all::<adw::PreferencesPage>(&dialog);
+    let page = |title: &str| pages.iter().find(|p| p.title() == title).unwrap();
+    let (notes, files) = (page("Notes"), page("Files"));
+    assert!(wait(|| shows(notes, "Nothing here")));
+    assert!(button(notes, "Empty…").is_none());
+    dialog.set_visible_page(files);
+    assert!(wait(|| shows(files, "a.pdf") && shows(files, "Борщ (deleted) · 2KB")));
+    press(files, "Delete Forever");
+    assert!(wait(|| shows(&window, "Delete “a.pdf” Forever?")));
+    press(&window.visible_dialog().unwrap(), "Delete Forever");
+    let sent = |call: &str| calls.lock().unwrap().iter().any(|(c, _)| c == call);
+    assert!(wait(|| sent(&format!("DELETE /trash/files/{ID}"))));
+    press(files, "Empty…");
+    assert!(wait(|| shows(&window, "Empty the Trash?")));
+    press(&window.visible_dialog().unwrap(), "Empty");
+    assert!(wait(|| sent("DELETE /trash/files") && shows(files, "Nothing here")));
+}
+
+/// Загруженное кнопкой над текстом сообщается по порядку, даже если дальше сбой.
+#[gtk::test]
+fn uploaded_files_are_reported_in_order() {
+    use private_notes::files::{FileEvent, Files};
+    let sent = Mutex::new(0);
+    let (base, _) = serve(move |call, _| {
+        if call.starts_with("GET") {
+            return error(404, "not_found");
+        }
+        let mut sent = sent.lock().unwrap();
+        *sent += 1;
+        if *sent == 3 {
+            error(503, "storage_unavailable")
+        } else {
+            (201, file(&format!("{sent}.pdf")))
+        }
+    });
+    let window = window("Upload");
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let events = log.clone();
+    let files = Files::new(move |event| match event {
+        FileEvent::Uploaded(files) => {
+            events.borrow_mut().extend(files.into_iter().map(|(file, _)| file.filename))
+        }
+        FileEvent::Message(text) => events.borrow_mut().push(text),
+        _ => {}
+    });
+    window.set_content(Some(files.widget()));
+    let (remote, note) = (remote(base), ID.parse().unwrap());
+    files.follow(Some(remote.clone()), Some(note), 0, false);
+    let chosen = || ["a", "b", "c"].map(|name| (name.to_owned(), vec![1])).to_vec();
+    files.upload(&remote, note, chosen(), true);
+    assert!(wait(|| log.borrow().len() == 4));
+    assert_eq!(*log.borrow(), ["Uploading…", "1.pdf", "2.pdf", "detail storage_unavailable"]);
+    // С панели файлы в текст не попадают.
+    log.borrow_mut().clear();
+    files.upload(&remote, note, chosen(), false);
+    wait(|| button(files.widget(), "Attach Files…").is_some());
+    assert!(log.borrow().is_empty());
 }

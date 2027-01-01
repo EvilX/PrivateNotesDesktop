@@ -30,6 +30,12 @@ struct Fixture {
 
 /// Окно с одним проектом и сервером, который принимает соединения и молчит.
 fn start(name: &str, fill: impl Fn(&Store)) -> Fixture {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", silent.local_addr().unwrap());
+    Fixture { silent: Some(silent), ..start_with(name, &server, fill) }
+}
+
+fn start_with(name: &str, server: &str, fill: impl Fn(&Store)) -> Fixture {
     // Тест не должен видеть настоящие заметки и хранилище ключей. Каталог GLib
     // запоминает один раз, поэтому он общий, а база в нём стирается.
     static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
@@ -41,14 +47,10 @@ fn start(name: &str, fill: impl Fn(&Store)) -> Fixture {
     }
     assert!(app::data_dir().starts_with(home));
     adw::init().unwrap();
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let server = format!("http://{}", silent.local_addr().unwrap());
-
     let store = Rc::new(Store::open(&app::data_dir()).unwrap());
     store.wipe().unwrap();
     fill(&store);
-    for (key, value) in [("server", server.as_str()), ("email", "a@example.com"), ("user_id", "1")]
-    {
+    for (key, value) in [("server", server), ("email", "a@example.com"), ("user_id", "1")] {
         store.set_meta(key, Some(value)).unwrap();
     }
     let application = adw::Application::builder()
@@ -60,7 +62,7 @@ fn start(name: &str, fill: impl Fn(&Store)) -> Fixture {
     let tokens = Tokens { access: "a".into(), refresh: "r".into() };
     let window = Window::show(&application, store.clone(), account, Some(tokens));
     wait(Duration::from_millis(500), || false);
-    Fixture { silent: Some(silent), application, store, window }
+    Fixture { silent: None, application, store, window }
 }
 
 /// Выход подтверждён, сервер молчит, окно закрыли: данные всё равно стираются.
@@ -447,7 +449,7 @@ fn card_has_a_menu() {
     let names: Vec<String> = (0..model.n_items())
         .map(|i| model.item_attribute_value(i, "label", None).unwrap().get().unwrap())
         .collect();
-    assert_eq!(names, ["Pin", "Public Links…", "Files…", "Move to…", "Delete…"]);
+    assert_eq!(names, ["Pin", "Public Links…", "Attachments…", "Move to…", "Delete…"]);
     popover.popdown();
     wait(Duration::from_millis(300), || false);
     window.close();
@@ -588,4 +590,148 @@ fn hotkeys_are_chosen_in_settings() {
     );
     settings.force_close();
     window.close();
+}
+
+/// Панель вложений открывается кнопкой над заметкой и следует за открытой заметкой.
+#[gtk::test]
+fn attachments_open_beside_the_note() {
+    let mut f = start("Attachments", |store| {
+        let project = store.create_project("Дом").unwrap();
+        let note = store.create_note(project, None).unwrap();
+        store.save_note(note, "a", "x\n").unwrap();
+    });
+    f.silent.take();
+    let window = f.application.windows()[0].clone();
+    let split = find::<adw::OverlaySplitView>(window.upcast_ref()).unwrap();
+    assert!(!split.shows_sidebar() && !split.is_collapsed());
+    let show = by_tip(window.upcast_ref(), "Show attachments").unwrap();
+    show.downcast_ref::<gtk::ToggleButton>().unwrap().set_active(true);
+    assert!(split.shows_sidebar());
+    assert!(wait(Duration::from_secs(3), || shown(&f, "The note is not on the server yet")));
+    assert!(by_tip(window.upcast_ref(), "Hide attachments").is_some());
+    f.window.editor().show_count(Some((3, 3_000_000)));
+    assert!(shown(&f, "(3, 2.86MB)"));
+    f.window.editor().show_count(None);
+    assert!(!shown(&f, "(3, 2.86MB)"));
+    window.close();
+}
+
+/// Картинка шире поля не раздвигает текст под панель вложений.
+#[gtk::test]
+fn wide_image_does_not_push_text_under_attachments() {
+    let mut f = start("Wide", |store| {
+        let project = store.create_project("Дом").unwrap();
+        let note = store.create_note(project, None).unwrap();
+        let bytes = gtk::glib::Bytes::from_owned(vec![90u8; 700 * 50 * 3]);
+        let format = gtk::gdk::MemoryFormat::R8g8b8;
+        let image = gtk::gdk::MemoryTexture::new(700, 50, format, &bytes, 700 * 3);
+        let id = store.add_image(note, "a.png", &image.save_to_png_bytes()).unwrap();
+        let text = format!("{}\n\n![a](attachment:{id})\n", "слово ".repeat(60));
+        store.save_note(note, "a", &text).unwrap();
+    });
+    f.silent.take();
+    let window = f.application.windows()[0].clone();
+    f.window.editor().show_files(true);
+    wait(Duration::from_millis(800), || false);
+    let split = find::<adw::OverlaySplitView>(window.upcast_ref()).unwrap();
+    let text = find::<gtk::TextView>(window.upcast_ref()).unwrap();
+    let panel = split.sidebar().unwrap().compute_bounds(&window).unwrap();
+    let field = text.compute_bounds(&window).unwrap();
+    assert!(field.x() + field.width() <= panel.x() + 1.0, "{field:?} {panel:?}");
+    let mut at = text.buffer().start_iter();
+    let mut right = 0;
+    while at.line() == 0 {
+        right = right.max(text.iter_location(&at).x());
+        at.forward_char();
+    }
+    assert!(right <= text.width(), "{right} > {}", text.width());
+    window.close();
+}
+
+/// Сервер с двумя проектами: заметка «b» второго лежит в корзине, пока её не вернут.
+fn server_with_trash() -> String {
+    use serde_json::{Value, json};
+    let id = |n: u8| format!("0199f000-0000-7000-8000-0000000000{n:02}");
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr());
+    let note = move |n: u8, project: u8, title: &str| {
+        json!({"id": id(n), "project": id(project), "category": null, "title": title, "sort": 0,
+            "version": 1, "updated_at": "2027-01-01T10:00:00Z", "text": "x\n", "attachments": []})
+    };
+    std::thread::spawn(move || {
+        let mut restored = false;
+        while let Ok(request) = server.recv() {
+            let url = request.url().trim_start_matches("/api/v1").to_owned();
+            let path = url.split('?').next().unwrap().to_owned();
+            let page =
+                |items: Vec<Value>| json!({"count": items.len(), "next": null, "results": items});
+            let project = |n: u8, name: &str| json!({"id": id(n), "name": name, "color": "#1C71D8", "icon": "", "description": "", "sort": n});
+            let answer = match path.as_str() {
+                "/projects" => page(vec![project(1, "Дом"), project(2, "Дача")]),
+                "/notes" if restored => page(vec![note(3, 1, "a"), note(4, 2, "b")]),
+                "/notes" => page(vec![note(3, 1, "a")]),
+                "/trash/notes" if !restored => page(vec![json!({"id": id(4), "title": "b",
+                    "deleted_at": "2027-01-01T10:00:00Z", "place": "Дача", "place_exists": true})]),
+                "/trash/notes" | "/trash/files" => page(vec![]),
+                path if path.ends_with("/categories") => json!([]),
+                path if path.ends_with("/restore") => {
+                    restored = true;
+                    note(4, 2, "b")
+                }
+                path if path.ends_with("03") => note(3, 1, "a"),
+                path if path.ends_with("04") && restored => note(4, 2, "b"),
+                _ => {
+                    let missing =
+                        tiny_http::Response::from_string(r#"{"code":"not_found","detail":""}"#);
+                    let _ = request.respond(missing.with_status_code(404));
+                    continue;
+                }
+            };
+            let _ = request.respond(tiny_http::Response::from_string(answer.to_string()));
+        }
+    });
+    base
+}
+
+/// Корзина слева от меню; восстановленная заметка открывается, когда придёт с сервера.
+#[gtk::test]
+fn restored_note_is_opened() {
+    let f = start_with("Trash", &server_with_trash(), |_| ());
+    let window = f.application.windows()[0].clone().downcast::<adw::ApplicationWindow>().unwrap();
+    assert!(wait(Duration::from_secs(5), || f.window.editor().title() == "a"));
+    let x = |tip| by_tip(window.upcast_ref(), tip).unwrap().compute_bounds(&window).unwrap().x();
+    let (trash, menu) = (x("Trash"), x("Menu"));
+    assert!(trash < menu && menu - trash < 60.0, "{trash} {menu}");
+    let button = by_tip(window.upcast_ref(), "Trash").unwrap();
+    button.downcast_ref::<gtk::Button>().unwrap().emit_clicked();
+    let found = || {
+        fn walk(widget: &gtk::Widget) -> Option<gtk::Button> {
+            if let Some(b) = widget.downcast_ref::<gtk::Button>()
+                && b.label().is_some_and(|l| l == "Restore")
+            {
+                return Some(b.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                if let Some(found) = walk(&widget) {
+                    return Some(found);
+                }
+                child = widget.next_sibling();
+            }
+            None
+        }
+        walk(window.visible_dialog()?.upcast_ref())
+    };
+    assert!(wait(Duration::from_secs(5), || found().is_some()));
+    found().unwrap().emit_clicked();
+    assert!(wait(Duration::from_secs(8), || f.window.editor().title() == "b"));
+    wait(Duration::from_millis(300), || false);
+    // Список перешёл в её проект, и заметка осталась открытой.
+    assert_eq!(f.window.editor().title(), "b");
+    let project = f.store.meta("project").unwrap();
+    assert!(window.visible_dialog().is_none(), "{project:?}");
+    window.close();
+    assert_eq!(f.store.projects().unwrap()[1].name, "Дача");
+    let saved = f.store.meta("project").unwrap().unwrap();
+    assert_eq!(saved, f.store.projects().unwrap()[1].id.to_string());
 }

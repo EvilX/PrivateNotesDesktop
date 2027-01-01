@@ -1,11 +1,13 @@
 //! Небольшие диалоги и контекстные меню.
 
+use crate::online::row;
 use crate::tabs::color_dot;
 use crate::tr;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use private_notes_core::store::{Category, Id, Project, check_place};
+use private_notes_core::store::{Category, Id, NoteInfo, Project, Store, check_place};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 fn dialog(heading: &str, body: Option<&str>, ok: &str) -> adw::AlertDialog {
@@ -168,6 +170,7 @@ type Places = Vec<(Option<Id>, String)>;
 /// Спрашивает проект и категорию в нём. `places` — все проекты с их категориями.
 pub fn choose_note_place(
     parent: &impl IsA<gtk::Widget>,
+    (heading, ok): (&str, &str),
     places: Vec<(Project, Vec<Category>)>,
     (project, category): (Id, Option<Id>),
     action: impl Fn(Id, Option<Id>) + 'static,
@@ -205,14 +208,98 @@ pub fn choose_note_place(
     let group = adw::PreferencesGroup::new();
     group.add(&projects);
     group.add(&categories);
-    let heading = tr!("Move Note", "Переместить заметку");
-    let dialog = dialog(heading, None, tr!("Move", "Переместить"));
+    let dialog = dialog(heading, None, ok);
     dialog.set_extra_child(Some(&group));
     dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
     on_ok(&dialog, move || {
         let Some((project, options)) = options.get(projects.selected() as usize) else { return };
         if let Some((category, _)) = options.get(categories.selected() as usize) {
             action(*project, *category);
+        }
+    });
+    dialog.present(Some(parent));
+}
+
+/// Сколько заметок показывать: остальные находит поиск.
+const CHOICES: usize = 100;
+
+/// Спрашивает заметку из всех проектов: недавнюю или найденную. `action` получает её
+/// id на сервере; заметок, которых там ещё нет, в списке не бывает.
+pub fn choose_note(
+    parent: &impl IsA<gtk::Widget>,
+    store: &Rc<Store>,
+    heading: &str,
+    ok: &str,
+    hint: Option<&str>,
+    exclude: Option<Id>,
+    action: impl Fn(Id) + 'static,
+) {
+    let dialog = dialog(heading, hint, ok);
+    dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    dialog.set_response_enabled("ok", false);
+    let placeholder = tr!("Search", "Поиск");
+    let search = gtk::SearchEntry::builder().placeholder_text(placeholder).build();
+    search.update_property(&[gtk::accessible::Property::Label(placeholder)]);
+    let list =
+        gtk::ListBox::builder().css_classes(["boxed-list"]).valign(gtk::Align::Start).build();
+    list.set_placeholder(Some(
+        &gtk::Label::builder()
+            .label(tr!("Nothing found", "Ничего не найдено"))
+            .margin_top(18)
+            .margin_bottom(18)
+            .css_classes(["dim-label"])
+            .build(),
+    ));
+    let names: HashMap<Id, String> =
+        store.projects().unwrap_or_default().into_iter().map(|p| (p.id, p.name)).collect();
+    let found: Rc<RefCell<Vec<Id>>> = Rc::default();
+    let fill = {
+        let (store, list, found) = (store.clone(), list.clone(), found.clone());
+        move |query: &str| {
+            let notes: Vec<NoteInfo> = match query.trim() {
+                "" => store.recent(CHOICES as u32 + 1),
+                query => store.search(query),
+            }
+            .unwrap_or_default();
+            let notes = notes.into_iter().filter(|note| Some(note.id) != exclude);
+            let known = notes.filter_map(|note| Some((store.server_note(note.id).ok()??, note)));
+            let notes: Vec<_> = known.take(CHOICES).collect();
+            list.remove_all();
+            for (_, note) in &notes {
+                let title = match note.title.as_str() {
+                    "" => tr!("Untitled", "Без названия"),
+                    title => title,
+                };
+                let row = row(title, names.get(&note.project).map_or("", String::as_str));
+                row.set_title_lines(1);
+                list.append(&row);
+            }
+            list.unselect_all();
+            *found.borrow_mut() = notes.into_iter().map(|(server, _)| server).collect();
+        }
+    };
+    fill("");
+    search.connect_search_changed(move |search| fill(&search.text()));
+    let weak = dialog.downgrade();
+    list.connect_selected_rows_changed(move |list| {
+        if let Some(dialog) = weak.upgrade() {
+            dialog.set_response_enabled("ok", list.selected_row().is_some());
+        }
+    });
+    let scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .min_content_height(300)
+        .child(&list)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.append(&search);
+    content.append(&scrolled);
+    dialog.set_extra_child(Some(&content));
+    dialog.set_focus(Some(&search));
+    on_ok(&dialog, move || {
+        let index = list.selected_row().map(|row| row.index() as usize);
+        if let Some(note) = index.and_then(|index| found.borrow().get(index).copied()) {
+            action(note);
         }
     });
     dialog.present(Some(parent));

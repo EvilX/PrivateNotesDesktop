@@ -5,6 +5,7 @@ mod images;
 mod toolbar;
 mod view;
 
+use crate::size::format_size;
 use crate::tr;
 use adw::prelude::*;
 use buffer::RichBuffer;
@@ -19,6 +20,8 @@ use std::time::{Duration, Instant};
 use view::RichView;
 
 const AUTOSAVE: Duration = Duration::from_secs(1);
+/// Чем открывать текст: оформленным или исходником.
+const MODE: &str = "editor_mode";
 const SAVE_RETRY: Duration = Duration::from_secs(10);
 /// Ограничения сервера.
 const MAX_TITLE: i32 = 500;
@@ -44,8 +47,10 @@ pub enum EditorEvent {
     /// Правка попала в другую заметку: исходную изменили или удалили.
     Moved(Id),
     Message(String),
-    /// Показать файлы заметки.
-    Files,
+    /// Открыта другая заметка или ни одной.
+    Opened,
+    /// Прикрепить к заметке файлы.
+    Attach,
     /// Открыть файл, на который ссылается текст.
     OpenFile(Id),
 }
@@ -65,12 +70,78 @@ struct Opened {
     blocks: Vec<Block>,
 }
 
+/// Кнопка панели вложений с их числом и объёмом.
+struct FilesButton {
+    button: gtk::ToggleButton,
+    label: gtk::Label,
+    count: gtk::Label,
+}
+
+impl FilesButton {
+    fn new() -> Self {
+        let (label, count) = (gtk::Label::new(None), gtk::Label::new(None));
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        content.append(&gtk::Image::from_icon_name("mail-attachment-symbolic"));
+        content.append(&label);
+        content.append(&count);
+        let button = gtk::ToggleButton::builder()
+            .child(&content)
+            .focus_on_click(false)
+            .valign(gtk::Align::Center)
+            .margin_end(8)
+            .css_classes(["flat"])
+            .build();
+        FilesButton { button, label, count }
+    }
+
+    fn update(&self) {
+        let text = if self.button.is_active() {
+            tr!("Hide attachments", "Скрыть вложения")
+        } else {
+            tr!("Show attachments", "Показать вложения")
+        };
+        self.label.set_label(text);
+        self.button.set_tooltip_text(Some(text));
+        let name = format!("{text} {}", self.count.label());
+        self.button.update_property(&[gtk::accessible::Property::Label(name.trim_end())]);
+    }
+}
+
+fn text_view(view: &gtk::TextView) {
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    view.set_left_margin(buffer::MARGIN);
+    view.set_right_margin(buffer::MARGIN);
+    view.set_top_margin(8);
+    view.set_bottom_margin(80);
+    view.add_css_class("note-text");
+    let name = tr!("Note text", "Текст заметки");
+    view.update_property(&[gtk::accessible::Property::Label(name)]);
+}
+
+fn scrolled(view: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
+    gtk::ScrolledWindow::builder()
+        // Не Never: широкая картинка раздвинула бы текст под панель вложений.
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vexpand(true)
+        .child(view)
+        .build()
+}
+
 pub struct Editor {
     store: Rc<Store>,
     root: gtk::Stack,
     title: gtk::Entry,
     view: RichView,
     rich: Rc<RichBuffer>,
+    /// Исходник. Пока открыт он, оформленный текст отстаёт и обновится при возврате.
+    source: gtk::TextView,
+    markdown: Cell<bool>,
+    /// Переводы строк в заметке как в Windows.
+    windows: Cell<bool>,
+    pages: gtk::Stack,
+    /// Текст и панель вложений справа от него.
+    split: adw::OverlaySplitView,
+    files: FilesButton,
     toolbar: toolbar::Toolbar,
     warning: gtk::Label,
     opened: RefCell<Option<Opened>>,
@@ -91,24 +162,18 @@ impl Editor {
     pub fn new(store: Rc<Store>) -> Rc<Self> {
         let rich = RichBuffer::new();
         let view = RichView::new(rich.buffer());
-        view.set_wrap_mode(gtk::WrapMode::WordChar);
+        text_view(view.upcast_ref());
         view.set_pixels_above_lines(4);
         view.set_pixels_below_lines(4);
         view.set_pixels_inside_wrap(2);
-        view.set_left_margin(buffer::MARGIN);
-        view.set_right_margin(buffer::MARGIN);
-        view.set_top_margin(8);
-        view.set_bottom_margin(80);
-        view.add_css_class("note-text");
-        view.update_property(&[gtk::accessible::Property::Label(tr!(
-            "Note text",
-            "Текст заметки"
-        ))]);
+        let source = gtk::TextView::builder().monospace(true).pixels_inside_wrap(2).build();
+        text_view(&source);
 
         let title = gtk::Entry::builder()
             .placeholder_text(tr!("Title", "Заголовок"))
             .max_length(MAX_TITLE)
             .has_frame(false)
+            .hexpand(true)
             .css_classes(["title-2", "note-title"])
             .build();
         let warning = gtk::Label::builder()
@@ -120,11 +185,20 @@ impl Editor {
             .visible(false)
             .css_classes(["error"])
             .build();
-        let scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&view)
+        let pages = gtk::Stack::new();
+        pages.add_named(&scrolled(&view), Some("rich"));
+        pages.add_named(&scrolled(&source), Some("source"));
+        let split = adw::OverlaySplitView::builder()
+            .content(&pages)
+            .sidebar_position(gtk::PackType::End)
+            .min_sidebar_width(260.0)
+            .max_sidebar_width(300.0)
+            .sidebar_width_fraction(0.5)
+            .show_sidebar(false)
+            // Иначе при расширении окна панель открывалась бы сама.
+            .pin_sidebar(true)
             .build();
+        let files = FilesButton::new();
 
         let root = gtk::Stack::new();
         root.add_named(
@@ -135,7 +209,26 @@ impl Editor {
             Some("empty"),
         );
         let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.add_named(&page, Some("note"));
+        // В узком окне панель вложений ложится поверх текста, в очень узком на кнопке
+        // остаются значок и объём.
+        let bin = adw::BreakpointBin::builder()
+            .width_request(320)
+            .height_request(150)
+            .child(&page)
+            .build();
+        for (width, short) in [(620.0, false), (520.0, true)] {
+            let narrow = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+                adw::BreakpointConditionLengthType::MaxWidth,
+                width,
+                adw::LengthUnit::Px,
+            ));
+            narrow.add_setter(&split, "collapsed", Some(&true.to_value()));
+            if short {
+                narrow.add_setter(&files.label, "visible", Some(&false.to_value()));
+            }
+            bin.add_breakpoint(narrow);
+        }
+        root.add_named(&bin, Some("note"));
 
         let editor = Rc::new_cyclic(|this: &Weak<Editor>| Editor {
             toolbar: toolbar::Toolbar::new(this.clone()),
@@ -144,6 +237,12 @@ impl Editor {
             title,
             view,
             rich,
+            source,
+            markdown: Cell::new(false),
+            windows: Cell::new(false),
+            pages,
+            split,
+            files,
             warning,
             opened: RefCell::new(None),
             history: RefCell::new(History::new(200)),
@@ -158,12 +257,19 @@ impl Editor {
             listener: RefCell::new(None),
             this: this.clone(),
         });
-        page.append(&editor.title);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        header.append(&editor.title);
+        header.append(&editor.files.button);
+        page.append(&header);
         page.append(editor.toolbar.widget());
         page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        page.append(&scroll);
+        page.append(&editor.split);
         page.append(&editor.warning);
         editor.connect();
+        editor.files.update();
+        if editor.store.meta(MODE).ok().flatten().as_deref() == Some("markdown") {
+            editor.show_markdown(true);
+        }
         editor
     }
 
@@ -186,6 +292,10 @@ impl Editor {
             let changed = changed.clone();
             move |_| changed()
         });
+        self.source.buffer().connect_changed({
+            let changed = changed.clone();
+            move |_| changed()
+        });
         self.title.connect_changed(move |_| changed());
         let update = self.with(|e| e.toolbar.update(&e.rich));
         buffer.connect_mark_set(move |buffer, _, mark| {
@@ -194,9 +304,7 @@ impl Editor {
             }
         });
 
-        let focus = self.with(|e| {
-            e.view.grab_focus();
-        });
+        let focus = self.with(Self::focus_text);
         self.title.connect_activate(move |_| focus());
 
         let this = self.this.clone();
@@ -254,11 +362,53 @@ impl Editor {
                 None
             });
         }
-        let paste = self.with(Self::paste);
-        self.view.connect_paste_clipboard(move |view| {
-            view.stop_signal_emission_by_name("paste-clipboard");
-            paste();
+        for view in [self.view.upcast_ref(), &self.source] {
+            let paste = self.with(Self::paste);
+            view.connect_paste_clipboard(move |view| {
+                view.stop_signal_emission_by_name("paste-clipboard");
+                paste();
+            });
+        }
+
+        let button = &self.files.button;
+        button
+            .bind_property("active", &self.split, "show-sidebar")
+            .bidirectional()
+            .sync_create()
+            .build();
+        let update = self.with(|e| e.files.update());
+        button.connect_active_notify(move |_| update());
+    }
+
+    /// Поле, в котором сейчас пишут.
+    fn current_view(&self) -> &gtk::TextView {
+        if self.markdown.get() { &self.source } else { self.view.upcast_ref() }
+    }
+
+    /// Виджет, который показывает вложения.
+    pub fn set_files_panel(&self, panel: &impl IsA<gtk::Widget>) {
+        self.split.set_sidebar(Some(panel));
+    }
+
+    pub fn show_files(&self, show: bool) {
+        self.split.set_show_sidebar(show);
+    }
+
+    /// Убирает панель вложений, если она закрывает текст.
+    pub fn uncover(&self) {
+        if self.split.is_collapsed() {
+            self.show_files(false);
+        }
+    }
+
+    /// Число и объём вложений на кнопке. `None` — неизвестны.
+    pub fn show_count(&self, count: Option<(usize, u64)>) {
+        self.files.count.set_label(&match count {
+            None => String::new(),
+            Some((0, _)) => "(0)".into(),
+            Some((count, size)) => format!("({count}, {})", format_size(size)),
         });
+        self.files.update();
     }
 
     pub fn widget(&self) -> &gtk::Widget {
@@ -282,7 +432,7 @@ impl Editor {
     }
 
     pub fn focus_text(&self) {
-        self.view.grab_focus();
+        self.current_view().grab_focus();
     }
 
     pub fn has_focus(&self) -> bool {
@@ -290,12 +440,14 @@ impl Editor {
     }
 
     pub fn scroll_to_cursor(&self) {
-        self.view.scroll_to_mark(&self.rich.buffer().get_insert(), 0.0, false, 0.0, 0.0);
+        let view = self.current_view();
+        view.scroll_to_mark(&view.buffer().get_insert(), 0.0, false, 0.0, 0.0);
     }
 
     /// Первая видимая строка.
     pub fn top_line(&self) -> i32 {
-        self.view.line_at_y(self.view.visible_rect().y()).0.line()
+        let view = self.current_view();
+        view.line_at_y(view.visible_rect().y()).0.line()
     }
 
     pub fn set_listener(&self, f: impl Fn(EditorEvent) + 'static) {
@@ -334,8 +486,9 @@ impl Editor {
     /// Выполняет `change`, после которого высота строк другая, и возвращает наверх
     /// ту же строку.
     pub fn keep_place<T>(&self, change: impl FnOnce() -> T) -> T {
-        let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
-        let (line, y) = self.view.line_at_y(self.view.visible_rect().y());
+        let view = self.current_view();
+        let scroll = view.vadjustment().map_or(0.0, |a| a.value());
+        let (line, y) = view.line_at_y(view.visible_rect().y());
         let (line, shift) = (line.line(), scroll - y as f64);
         let result = change();
         if scroll <= 0.0 {
@@ -345,7 +498,7 @@ impl Editor {
         // посчитанного не прокрутить. scroll_to_mark не подходит: он едет к месту
         // с начала заметки на глазах.
         let frames = Cell::new(30);
-        self.view.add_tick_callback(move |view, _| {
+        view.add_tick_callback(move |view, _| {
             let (Some(line), Some(a)) = (view.buffer().iter_at_line(line), view.vadjustment())
             else {
                 return glib::ControlFlow::Break;
@@ -367,7 +520,12 @@ impl Editor {
     /// Запоминает заметку из базы как открытую. `shown` — что сейчас в редакторе.
     fn adopt(&self, note: Note, shown: &[Block]) {
         let blocks = parse(&note.text);
-        match buffer::moved_targets(shown, &blocks) {
+        let moved = buffer::moved_targets(shown, &blocks);
+        if self.markdown.get() {
+            // Отменить можно только свою правку, а не чужую.
+            self.set_source(&note.text, moved.is_some());
+        }
+        match moved {
             Some(moved) if moved.is_empty() => {}
             Some(moved) => self.retarget(&moved),
             None => {
@@ -406,6 +564,115 @@ impl Editor {
         }
     }
 
+    // Исходник.
+
+    pub fn is_markdown(&self) -> bool {
+        self.markdown.get()
+    }
+
+    /// Переключает между оформленным текстом и исходником. Заметку это не меняет.
+    pub fn set_markdown(&self, on: bool) {
+        // Сначала сохранить: дальше текст берётся из базы байт в байт.
+        if on != self.markdown.get() && self.flush() {
+            let text = self.opened.borrow().as_ref().map_or(String::new(), |o| o.text.clone());
+            if on {
+                self.open_source(&text);
+            } else {
+                let blocks = parse(&text);
+                let shown = buffer::read(self.rich.buffer());
+                if buffer::moved_targets(&shown, &blocks).is_none_or(|moved| !moved.is_empty()) {
+                    self.history.borrow_mut().push(self.snapshot());
+                    self.typed_at.set(None);
+                    self.show(&blocks, 0);
+                }
+            }
+            self.show_markdown(on);
+            let mode = on.then_some("markdown");
+            if let Err(e) = self.store.set_meta(MODE, mode) {
+                self.emit(EditorEvent::Message(e.to_string()));
+            }
+            self.focus_text();
+        }
+        // Кнопка уже нажата, даже если переключить не удалось.
+        self.toolbar.set_markdown(self.markdown.get());
+    }
+
+    fn show_markdown(&self, on: bool) {
+        self.markdown.set(on);
+        self.pages.set_visible_child_name(if on { "source" } else { "rich" });
+        self.toolbar.set_markdown(on);
+    }
+
+    fn shown_source(&self) -> String {
+        let buffer = self.source.buffer();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).into()
+    }
+
+    /// Исходник с переводами строк, как в заметке.
+    fn read_source(&self) -> String {
+        let text = self.shown_source();
+        if self.windows.get() { text.replace('\n', "\r\n") } else { text }
+    }
+
+    /// Показывает исходник только что открытой заметки.
+    fn open_source(&self, text: &str) {
+        self.set_source("", false);
+        self.set_source(text, false);
+        let buffer = self.source.buffer();
+        buffer.place_cursor(&buffer.start_iter());
+        self.source.scroll_to_mark(&buffer.get_insert(), 0.0, false, 0.0, 0.0);
+    }
+
+    /// Заменяет только изменившееся, чтобы не сбить курсор.
+    fn set_source(&self, text: &str, undoable: bool) {
+        // Смешанные переводы строк остаются как есть.
+        let unix = text.replace("\r\n", "\n");
+        let lines = unix.matches('\n').count();
+        let windows = lines > 0 && text.matches("\r\n").count() == lines;
+        self.windows.set(windows);
+        let new: Vec<char> = if windows { &unix } else { text }.chars().collect();
+        let old: Vec<char> = self.shown_source().chars().collect();
+        if old == new {
+            return;
+        }
+        let same = |(a, b): &(&char, &char)| a == b;
+        let start = old.iter().zip(&new).take_while(same).count();
+        let (old_rest, new_rest) = (&old[start..], &new[start..]);
+        let end = old_rest.iter().rev().zip(new_rest.iter().rev()).take_while(same).count();
+        let insert: String = new_rest[..new_rest.len() - end].iter().collect();
+
+        let buffer = self.source.buffer();
+        let loading = self.loading.replace(true);
+        if undoable {
+            buffer.begin_user_action();
+        } else {
+            buffer.begin_irreversible_action();
+        }
+        let mut from = buffer.iter_at_offset(start as i32);
+        buffer.delete(&mut from, &mut buffer.iter_at_offset((old.len() - end) as i32));
+        buffer.insert(&mut buffer.iter_at_offset(start as i32), &insert);
+        if undoable {
+            buffer.end_user_action();
+        } else {
+            buffer.end_irreversible_action();
+        }
+        self.loading.set(loading);
+    }
+
+    fn insert_source(&self, text: &str) {
+        let buffer = self.source.buffer();
+        buffer.begin_user_action();
+        buffer.delete_selection(true, true);
+        buffer.insert_at_cursor(text);
+        buffer.end_user_action();
+    }
+
+    /// Вставляет в исходник разметку картинки или ссылки.
+    fn insert_markup(&self, span: Span) {
+        let block = Block { kind: Kind::Paragraph, spans: vec![span], source: None };
+        self.insert_source(render(&[block]).trim_end());
+    }
+
     fn set_title(&self, title: &str) {
         if self.title.text() != title {
             self.loading.set(true);
@@ -439,7 +706,8 @@ impl Editor {
         let Some(note) = note else {
             *self.opened.borrow_mut() = None;
             self.show(&[], 0);
-            return;
+            self.open_source("");
+            return self.emit(EditorEvent::Opened);
         };
         let blocks = parse(&note.text);
         self.loading.set(true);
@@ -447,6 +715,9 @@ impl Editor {
             self.title.set_text(&note.info.title);
         }
         self.show(&blocks, 0);
+        if self.markdown.get() {
+            self.open_source(&note.text);
+        }
         *self.opened.borrow_mut() = Some(Opened {
             id: note.info.id,
             project: note.info.project,
@@ -456,10 +727,11 @@ impl Editor {
             blocks,
         });
         self.update_warning(note.info.error);
+        self.emit(EditorEvent::Opened);
     }
 
     fn update_warning(&self, error: Option<String>) {
-        let too_long = self.rich.buffer().char_count() as usize > MAX_TEXT;
+        let too_long = self.current_view().buffer().char_count() as usize > MAX_TEXT;
         let text = if too_long {
             tr!(
                 "The note is longer than 1,000,000 characters. It is kept on this computer, but the server will not accept it",
@@ -555,7 +827,11 @@ impl Editor {
         let begin = Instant::now();
         let Some(opened) = self.opened.take() else { return true };
         let title = self.title();
-        let text = render(&reconcile(&opened.blocks, buffer::read(self.rich.buffer())));
+        let text = if self.markdown.get() {
+            self.read_source()
+        } else {
+            render(&reconcile(&opened.blocks, buffer::read(self.rich.buffer())))
+        };
         if title == opened.title && text == opened.text {
             *self.opened.borrow_mut() = Some(opened);
             return true;
@@ -620,7 +896,7 @@ impl Editor {
             self.set_title(&note.info.title);
         }
         self.adopt(note, &opened.blocks);
-        if self.has_new_images() {
+        if !self.markdown.get() && self.has_new_images() {
             self.reshow(&buffer::read(self.rich.buffer()));
         }
     }
@@ -744,7 +1020,11 @@ impl Editor {
             let target = format!("attachment:{id}");
             let image = self.image(&target)?;
             let alt = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-            self.rich.insert_image(alt, &target, image);
+            if self.markdown.get() {
+                self.insert_markup(Span::Image { alt: alt.into(), target });
+            } else {
+                self.rich.insert_image(alt, &target, image);
+            }
             Some(())
         });
         if inserted.is_none() {
@@ -754,22 +1034,52 @@ impl Editor {
         }
     }
 
-    pub(crate) fn show_files(&self) {
-        self.emit(EditorEvent::Files);
+    pub(crate) fn attach_files(&self) {
+        self.emit(EditorEvent::Attach);
     }
 
     /// Вставляет файл с сервера: картинку, если она уже есть в базе, иначе ссылку.
     pub fn insert_file(&self, id: Id, filename: &str) {
+        self.insert_files(&[(id, filename)]);
+    }
+
+    /// Вставляет файлы по порядку. Ссылки подряд разделяет пробелом.
+    pub fn insert_files(&self, files: &[(Id, &str)]) {
+        let mut after_link = false;
+        for (id, filename) in files {
+            after_link = self.insert_one(*id, filename, after_link);
+        }
+        self.focus_text();
+    }
+
+    /// Возвращает `true`, если вставлена ссылка.
+    fn insert_one(&self, id: Id, filename: &str, after_link: bool) -> bool {
         let target = format!("attachment:{id}");
-        if let Some(image) = self.image(&target) {
+        let image = self.image(&target);
+        let link = image.is_none();
+        let apart = link && after_link;
+        let span = if image.is_some() {
+            Span::Image { alt: filename.into(), target: target.clone() }
+        } else {
+            let style = Style { link: Some(target.clone()), ..Style::default() };
+            Span::Text { text: filename.into(), style }
+        };
+        if self.markdown.get() {
+            if apart {
+                self.insert_source(" ");
+            }
+            self.insert_markup(span);
+        } else if let Some(image) = image {
             self.rich.insert_image(filename, &target, image);
         } else {
-            let style = Style { link: Some(target), ..Style::default() };
-            let spans = vec![Span::Text { text: filename.into(), style }];
+            let mut spans = vec![span];
+            if apart {
+                spans.insert(0, Span::Text { text: " ".into(), style: Style::default() });
+            }
             let block = Block { kind: Kind::Paragraph, spans, source: None };
             self.rich.insert_blocks(&[block], &|_| None);
         }
-        self.view.grab_focus();
+        link
     }
 
     /// Файла больше нет: картинка в тексте становится заглушкой.
@@ -813,21 +1123,25 @@ impl Editor {
             } else if let Some(text) = text {
                 editor.paste_text(&text, clipboard.is_local());
             }
-            editor.view.scroll_mark_onscreen(&editor.rich.buffer().get_insert());
+            let view = editor.current_view();
+            view.scroll_mark_onscreen(&view.buffer().get_insert());
         });
     }
 
     fn paste_text(&self, text: &str, own: bool) {
+        let plain = text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', "");
+        if self.markdown.get() {
+            return self.insert_source(&plain);
+        }
         let copied = self.copied.borrow();
         if let Some((_, blocks)) = copied.as_ref().filter(|(copied, _)| own && copied == text) {
             self.rich.insert_blocks(blocks, &|target| self.image(target));
             return;
         }
-        let text = text.replace("\r\n", "\n").replace('\r', "\n").replace('\0', "");
         let buffer = self.rich.buffer();
         buffer.begin_user_action();
         buffer.delete_selection(true, true);
-        buffer.insert_at_cursor(&text);
+        buffer.insert_at_cursor(&plain);
         buffer.end_user_action();
     }
 }

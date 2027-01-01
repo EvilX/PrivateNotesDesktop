@@ -55,6 +55,9 @@ pub struct RAttachment {
     pub is_image: bool,
     /// Временный адрес относительно сервера.
     pub url: String,
+    /// Заметка, в которой лежит файл. Старые серверы её не называют.
+    #[serde(default)]
+    pub note: Option<ServerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

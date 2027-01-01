@@ -449,13 +449,116 @@ fn remote_update_keeps_the_scroll() {
     window.destroy();
 }
 
-/// Заголовок мельче третьего выбрать нельзя, но в чужой заметке он сохраняется.
+/// Заголовок мельче пятого выбрать нельзя, но в чужой заметке он сохраняется.
 #[gtk::test]
 fn small_headings_are_kept() {
-    let f = Fixture::new("##### мелкий\n\nx\n");
+    let f = Fixture::new("###### мелкий\n\nx\n");
     f.after("мелкий");
     f.typed("!");
-    assert_eq!(f.saved(), "##### мелкий!\n\nx\n");
+    assert_eq!(f.saved(), "###### мелкий!\n\nx\n");
+}
+
+fn find<T: IsA<gtk::Widget>>(widget: &gtk::Widget, wanted: &impl Fn(&T) -> bool) -> Option<T> {
+    if let Some(found) = widget.downcast_ref::<T>().filter(|w| wanted(w)) {
+        return Some(found.clone());
+    }
+    let mut children = std::iter::successors(widget.first_child(), |w| w.next_sibling());
+    children.find_map(|child| find(&child, wanted))
+}
+
+#[gtk::test]
+fn headings_up_to_the_fifth_are_offered() {
+    let f = Fixture::new("x\n");
+    let kinds = find::<gtk::DropDown>(f.editor.widget(), &|_| true).unwrap();
+    for level in [4, 5] {
+        kinds.set_selected(level);
+        assert_eq!(f.saved(), format!("{} x\n", "#".repeat(level as usize)));
+        assert_eq!(kinds.selected(), level);
+    }
+}
+
+impl Fixture {
+    /// Поле с исходником.
+    fn source(&self) -> gtk::TextBuffer {
+        find::<gtk::TextView>(self.editor.widget(), &|v| v.is_monospace()).unwrap().buffer()
+    }
+
+    fn shown(&self) -> String {
+        let buffer = self.source();
+        buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).into()
+    }
+}
+
+#[gtk::test]
+fn markdown_is_edited_as_is() {
+    let f = Fixture::new(SAMPLE);
+    let before = f.store.note(f.note).unwrap().unwrap();
+    f.editor.set_markdown(true);
+    assert_eq!(f.shown(), SAMPLE);
+    f.editor.set_markdown(false);
+    f.editor.set_markdown(true);
+    assert!(f.editor.flush());
+    let after = f.store.note(f.note).unwrap().unwrap();
+    assert_eq!((before.text, before.info.updated_at), (after.text, after.info.updated_at));
+
+    let source = f.source();
+    source.insert(&mut source.end_iter(), "# Итог");
+    assert_eq!(f.saved(), format!("{SAMPLE}# Итог"));
+    f.editor.set_markdown(false);
+    let blocks = read(&f.buffer());
+    assert_eq!(blocks.last().unwrap().kind, Kind::Heading(1));
+    // Правку исходника можно отменить и после возврата.
+    f.editor.undo();
+    assert_eq!(f.saved(), SAMPLE);
+    f.editor.redo();
+    assert_eq!(f.saved(), format!("{SAMPLE}\n# Итог\n"));
+
+    // Выбор запоминается.
+    f.editor.set_markdown(true);
+    let again = Editor::new(f.store.clone());
+    again.open(Some(f.note));
+    assert!(again.is_markdown());
+}
+
+#[gtk::test]
+fn markdown_keeps_windows_line_ends() {
+    let f = Fixture::new("a\r\nb");
+    f.editor.set_markdown(true);
+    assert_eq!(f.shown(), "a\nb");
+    f.source().insert(&mut f.source().end_iter(), "\nc");
+    assert_eq!(f.saved(), "a\r\nb\r\nc");
+}
+
+#[gtk::test]
+fn markdown_follows_other_devices() {
+    let f = Fixture::new("один\n\nдва\n");
+    f.editor.set_markdown(true);
+    let source = f.source();
+    source.place_cursor(&source.iter_at_offset(8));
+    f.store.save_note(f.note, "t", "ноль\n\nодин\n\nдва\n").unwrap();
+    f.editor.refresh();
+    assert_eq!(f.shown(), "ноль\n\nодин\n\nдва\n");
+    assert_eq!(source.cursor_position(), 14);
+    // Отмена не возвращает заметку к тексту до чужой правки.
+    assert!(!source.can_undo());
+    f.editor.set_markdown(false);
+    f.editor.undo();
+    assert_eq!(f.saved(), "ноль\n\nодин\n\nдва\n");
+}
+
+#[gtk::test]
+fn markdown_gets_files_as_markup() {
+    let f = Fixture::new("x\n");
+    f.editor.set_markdown(true);
+    let source = f.source();
+    source.place_cursor(&source.start_iter());
+    let id = "0199f000-0000-7000-8000-000000000001";
+    f.editor.insert_file(id.parse().unwrap(), "план [1].pdf");
+    let text = f.saved();
+    assert!(text.ends_with(&format!("](attachment:{id})x\n")), "{text}");
+    let spans = &parse(&text)[0].spans;
+    assert!(matches!(&spans[0], Span::Text { text, style }
+        if text == "план [1].pdf" && style.link.is_some()));
 }
 
 #[gtk::test]
@@ -466,4 +569,24 @@ fn many_links_open_quickly() {
     let spent = begin.elapsed();
     println!("10 000 ссылок: {spent:?}");
     assert!(spent.as_secs_f32() < 5.0, "{spent:?}");
+}
+
+/// Несколько файлов встают в место курсора по порядку, не слипаясь.
+#[gtk::test]
+fn files_are_inserted_at_the_cursor() {
+    let ids: Vec<Id> = (0..2).map(|_| Id::new_v4()).collect();
+    let files = [(ids[0], "а.pdf"), (ids[1], "б.pdf")];
+    let links = format!("[а.pdf](attachment:{}) [б.pdf](attachment:{})", ids[0], ids[1]);
+    for markdown in [false, true] {
+        let f = Fixture::new("до после\n");
+        if markdown {
+            f.editor.set_markdown(true);
+            let source = f.source();
+            source.place_cursor(&source.iter_at_offset(3));
+        } else {
+            f.after("до ");
+        }
+        f.editor.insert_files(&files);
+        assert_eq!(f.saved(), format!("до {links}после\n"), "{markdown}");
+    }
 }

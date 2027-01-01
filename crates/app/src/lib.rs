@@ -17,7 +17,9 @@ pub mod palette;
 pub mod secrets;
 pub mod settings;
 pub mod shares;
+pub mod size;
 pub mod tabs;
+pub mod trash;
 pub mod view_menu;
 pub mod window;
 

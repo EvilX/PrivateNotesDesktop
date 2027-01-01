@@ -2,9 +2,10 @@
 
 use crate::categories::{Categories, CategoryAction};
 use crate::dialogs::{
-    ask_name, ask_project, choose_note_place, choose_parent, confirm, popup_menu,
+    ask_name, ask_project, choose_note, choose_note_place, choose_parent, confirm, popup_menu,
 };
 use crate::editor::{Editor, EditorEvent};
+use crate::files::{FileEvent, Files};
 use crate::hotkeys::{self, Hotkey};
 use crate::i18n::lang;
 use crate::login::{self, Account};
@@ -12,6 +13,7 @@ use crate::notes::{NoteAction, Notes, restore_selection};
 use crate::online::{message, request};
 use crate::secrets::Keyring;
 use crate::tabs::{TabAction, Tabs};
+use crate::trash::{self, Restored, Trash};
 use crate::{
     APP_ID, account, app, conflict_suffix, files, palette, settings, shares, tr, view_menu,
 };
@@ -24,10 +26,12 @@ use private_notes_core::worker::{Event, Worker};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 const SYNC_DELAY: Duration = Duration::from_secs(2);
+/// Дольше ждать восстановленную заметку незачем: человек уже занят другим.
+const ARRIVAL: Duration = Duration::from_secs(30);
 
 pub struct Window {
     app: adw::Application,
@@ -47,6 +51,12 @@ pub struct Window {
     categories: Rc<Categories>,
     notes: Rc<Notes>,
     editor: Rc<Editor>,
+    files: Rc<Files>,
+    /// Открытая корзина.
+    trash: RefCell<Weak<Trash>>,
+    /// Восстановленная заметка, которую нужно открыть, когда она придёт с сервера,
+    /// и нужны ли её вложения.
+    arriving: Cell<Option<(ServerId, bool, Instant)>>,
     status: gtk::Label,
     /// Масштаб в меню.
     percent: RefCell<Option<gtk::Button>>,
@@ -93,6 +103,7 @@ impl Window {
             let on_tab = this.clone();
             let on_category = this.clone();
             let on_note = this.clone();
+            let on_file = this.clone();
             let number = |key, default| {
                 store.meta(key).ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(default)
             };
@@ -143,6 +154,13 @@ impl Window {
                     }
                 }),
                 editor: Editor::new(store.clone()),
+                files: Files::new(move |event| {
+                    if let Some(window) = on_file.upgrade() {
+                        window.file_event(event);
+                    }
+                }),
+                trash: RefCell::default(),
+                arriving: Cell::default(),
                 status: gtk::Label::new(None),
                 percent: RefCell::new(None),
                 projects: RefCell::default(),
@@ -214,10 +232,18 @@ impl Window {
         header.pack_start(self.tabs.widget());
         header.pack_start(&plus);
         header.pack_end(&menu_button);
+        header.pack_end(
+            &gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text(tr!("Trash", "Корзина"))
+                .action_name("win.trash")
+                .build(),
+        );
 
         self.categories.widget().set_size_request(150, -1);
         self.notes.widget().set_size_request(170, -1);
         self.editor.widget().set_size_request(320, -1);
+        self.editor.set_files_panel(self.files.widget());
         self.inner.set_start_child(Some(self.notes.widget()));
         self.inner.set_end_child(Some(self.editor.widget()));
         self.outer.set_start_child(Some(self.categories.widget()));
@@ -277,9 +303,13 @@ impl Window {
                     "Заметку изменили на другом устройстве. Ваша версия сохранена отдельно"
                 )),
                 EditorEvent::Message(text) => return window.toast(&text),
-                EditorEvent::Files => {
-                    if let Some(id) = window.editor.note() {
-                        window.files(id);
+                EditorEvent::Opened => return window.follow_files(false),
+                EditorEvent::Attach => {
+                    if let Some(id) = window.editor.note()
+                        && window.on_server(id).is_some()
+                    {
+                        window.follow_files(false);
+                        window.files.choose(true);
                     }
                     return;
                 }
@@ -299,6 +329,7 @@ impl Window {
             w.notes.redraw();
             w.reload();
         });
+        self.action("trash", Self::show_trash);
         self.action("account", Self::show_account);
         self.action("settings", |w| {
             w.settings();
@@ -477,6 +508,7 @@ impl Window {
                 ));
             }
             window.remote.replace(Some(remote.clone()));
+            window.follow_files(false);
             let suffix = conflict_suffix().to_owned();
             let (worker, events) =
                 Worker::spawn(app::data_dir(), Box::new(remote), suffix, SYNC_INTERVAL, SYNC_DELAY);
@@ -494,10 +526,22 @@ impl Window {
             Event::Status { online, .. } => {
                 self.online.set(Some(online));
                 self.update_status();
+                if online {
+                    self.follow_files(false);
+                    self.files.retry();
+                }
             }
-            Event::Changed => self.queue_reload(),
+            Event::Changed => {
+                self.follow_files(true);
+                self.queue_reload();
+                // Удалённое здесь только что дошло до сервера.
+                if let Some(trash) = self.trash.borrow().upgrade() {
+                    trash.reload();
+                }
+            }
             Event::SessionExpired => {
                 self.remote.replace(None);
+                self.follow_files(false);
                 self.online.set(Some(false));
                 self.update_status();
                 self.banner.set_revealed(true);
@@ -582,34 +626,145 @@ impl Window {
         });
     }
 
+    fn show_trash(&self) {
+        self.editor.flush();
+        self.kick();
+        let Some(remote) = self.online() else { return };
+        let this = self.this.clone();
+        let trash = trash::show(&self.window, remote, self.store.clone(), move |restored| {
+            if let Some(window) = this.upgrade() {
+                window.restored(restored);
+            }
+        });
+        self.trash.replace(Rc::downgrade(&trash));
+    }
+
+    /// Открывает восстановленную заметку или заметку с восстановленным файлом.
+    fn restored(&self, restored: Restored) {
+        let (note, files) = match &restored {
+            Restored::Note(id) => (Some(*id), false),
+            Restored::File(file) => (file.note, true),
+        };
+        let Some(note) = note else { return };
+        self.arriving.set(Some((note, files, Instant::now())));
+        self.open_arrived();
+        self.kick();
+        if let Restored::File(file) = restored
+            && file.is_image
+            && let Some(id) = self.store.local_note(note).ok().flatten()
+        {
+            // Картинка могла остаться в тексте.
+            self.load_image(id, file, |window, _| window.editor.refresh());
+        }
+    }
+
+    fn open_arrived(&self) {
+        let Some((note, files, since)) = self.arriving.get() else { return };
+        if since.elapsed() > ARRIVAL {
+            return self.arriving.set(None);
+        }
+        let Some(id) = self.check(self.store.local_note(note)).flatten() else { return };
+        self.arriving.set(None);
+        self.notes.clear_search();
+        if self.editor.note() != Some(id) && !self.editor.open(Some(id)) {
+            return;
+        }
+        self.show_place(id);
+        self.queue_reload();
+        if files {
+            self.editor.show_files(true);
+            self.follow_files(true);
+        }
+    }
+
     pub fn share(&self, id: Id) {
         if let Some((remote, note)) = self.on_server(id) {
             shares::show(&self.window, remote, note);
         }
     }
 
-    fn files(&self, id: Id) {
-        // Файлы вставляются в открытую заметку.
+    /// Открывает заметку вместе с её вложениями.
+    fn show_files(&self, id: Id) {
         if self.editor.note() != Some(id) {
             self.note_action(NoteAction::Select(id));
             self.notes.select(self.editor.note());
         }
-        let Some((remote, note)) = self.on_server(id) else { return };
-        let (insert, deleted) = (self.this.clone(), self.this.clone());
-        files::show(
+        if self.editor.note() == Some(id) {
+            self.editor.show_files(true);
+        }
+    }
+
+    /// Показывает вложения открытой заметки. `changed` — на сервере были изменения.
+    fn follow_files(&self, changed: bool) {
+        let note = self.editor.note();
+        let sent = note.and_then(|id| self.store.server_note(id).ok().flatten());
+        let images = note.and_then(|id| self.store.sent_images(id).ok()).unwrap_or(0);
+        self.files.follow(self.remote.borrow().clone(), sent, images, changed);
+    }
+
+    fn file_event(&self, event: FileEvent) {
+        match event {
+            FileEvent::Count(count) => self.editor.show_count(count),
+            FileEvent::Insert(file) => {
+                if let Some(note) = self.editor.note() {
+                    self.editor.uncover();
+                    self.insert_file(note, file);
+                }
+            }
+            FileEvent::Uploaded(files) => {
+                let Some(note) = self.editor.note() else { return };
+                for (file, bytes) in files.iter().filter(|(file, _)| file.is_image) {
+                    self.check(self.store.remember_image(note, file.id, &file.filename, bytes));
+                }
+                let files: Vec<_> =
+                    files.iter().map(|(file, _)| (file.id, file.filename.as_str())).collect();
+                self.editor.insert_files(&files);
+            }
+            FileEvent::Move(file) => self.ask_move_file(file),
+            FileEvent::Deleted(id) => self.file_gone(id),
+            FileEvent::Message(text) => self.toast(&text),
+            FileEvent::Close => self.editor.show_files(false),
+        }
+    }
+
+    /// Файла в открытой заметке больше нет.
+    fn file_gone(&self, id: ServerId) {
+        self.check(self.store.forget_image(id));
+        self.editor.forget_file(id);
+    }
+
+    fn ask_move_file(&self, file: RAttachment) {
+        let Some(note) = self.editor.note() else { return };
+        self.editor.flush();
+        let text = self.store.note(note).ok().flatten().map(|note| note.text);
+        let used = text.is_some_and(|text| text.contains(&format!("attachment:{}", file.id)));
+        let (this, id) = (self.this.clone(), file.id);
+        choose_note(
             &self.window,
-            remote,
-            note,
-            move |file| {
-                if let Some(window) = insert.upgrade() {
-                    window.insert_file(id, file);
-                }
-            },
-            move |file| {
-                if let Some(window) = deleted.upgrade() {
-                    window.check(window.store.forget_image(file));
-                    window.editor.forget_file(file);
-                }
+            &self.store,
+            &tr!("Move “{}”", "Перенести «{}»").replace("{}", &file.filename),
+            tr!("Move", "Перенести"),
+            used.then_some(tr!(
+                "The text of this note will no longer show the file",
+                "В тексте этой заметки файла не станет видно"
+            )),
+            Some(note),
+            move |target| {
+                let Some(window) = this.upgrade() else { return };
+                let Some(remote) = window.online() else { return };
+                let this = this.clone();
+                request(
+                    &remote,
+                    move |r| r.move_attachment(id, target),
+                    move |result| {
+                        let Some(window) = this.upgrade() else { return };
+                        match result {
+                            Ok(_) => window.file_gone(id),
+                            Err(e) => window.toast(&message(&e)),
+                        }
+                        window.follow_files(true);
+                    },
+                );
             },
         );
     }
@@ -622,6 +777,20 @@ impl Window {
             }
             return;
         }
+        self.load_image(note, file, move |window, file| {
+            if window.editor.note() == Some(note) {
+                window.editor.insert_file(file.id, &file.filename);
+            }
+        });
+    }
+
+    /// Скачивает картинку заметки в базу.
+    fn load_image(
+        &self,
+        note: Id,
+        file: RAttachment,
+        done: impl FnOnce(&Window, &RAttachment) + 'static,
+    ) {
         let Some(remote) = self.online() else { return };
         let (this, url) = (self.this.clone(), file.url.clone());
         request(
@@ -633,8 +802,8 @@ impl Window {
                     Ok(bytes) => {
                         let saved =
                             window.store.remember_image(note, file.id, &file.filename, &bytes);
-                        if window.check(saved).is_some() && window.editor.note() == Some(note) {
-                            window.editor.insert_file(file.id, &file.filename);
+                        if window.check(saved).is_some() {
+                            done(&window, &file);
                         }
                     }
                     Err(e) => window.toast(&message(&e)),
@@ -663,6 +832,7 @@ impl Window {
                 if let Some(window) = this.upgrade() {
                     window.reload_queued.set(false);
                     window.reload();
+                    window.open_arrived();
                 }
             });
         }
@@ -740,6 +910,7 @@ impl Window {
         if self.project.get() == Some(id) {
             return;
         }
+        self.arriving.set(None);
         if !self.editor.open(None) {
             // Вкладки перестроятся и покажут прежний проект.
             self.projects.borrow_mut().clear();
@@ -838,8 +1009,8 @@ impl Window {
             &self.window,
             tr!("Delete Project?", "Удалить проект?"),
             tr!(
-                "All its categories and notes will be deleted permanently, on the server too",
-                "Все его категории и заметки удалятся безвозвратно, в том числе на сервере"
+                "Its categories will be deleted too. All their notes will go to the trash",
+                "Его категории тоже удалятся. Все заметки попадут в корзину"
             ),
             tr!("Delete", "Удалить"),
             move || delete(&()),
@@ -850,6 +1021,7 @@ impl Window {
         let Some(project) = self.project.get() else { return };
         match action {
             CategoryAction::Select(filter) => {
+                self.arriving.set(None);
                 let searching = !self.notes.query().is_empty();
                 self.notes.clear_search();
                 if self.filter.get() != filter || searching {
@@ -909,8 +1081,8 @@ impl Window {
                     &self.window,
                     tr!("Delete Category?", "Удалить категорию?"),
                     tr!(
-                        "Its subcategories and notes will be deleted permanently, on the server too",
-                        "Вложенные категории и заметки удалятся безвозвратно, в том числе на сервере"
+                        "Its subcategories will be deleted too. All their notes will go to the trash",
+                        "Вложенные категории тоже удалятся. Все заметки попадут в корзину"
                     ),
                     tr!("Delete", "Удалить"),
                     move || delete(&()),
@@ -923,6 +1095,7 @@ impl Window {
         let Some(project) = self.project.get() else { return };
         match action {
             NoteAction::Select(id) => {
+                self.arriving.set(None);
                 if self.editor.note() != Some(id) && !self.editor.open(Some(id)) {
                     return self.queue_reload();
                 }
@@ -931,6 +1104,7 @@ impl Window {
                 }
             }
             NoteAction::New => {
+                self.arriving.set(None);
                 if !self.editor.flush() {
                     return;
                 }
@@ -951,7 +1125,7 @@ impl Window {
                 self.local_change();
             }
             NoteAction::Share(id) => self.share(id),
-            NoteAction::Files(id) => self.files(id),
+            NoteAction::Files(id) => self.show_files(id),
             NoteAction::Reorder => self.reload(),
             NoteAction::SettingsNotSaved(e) => self.view_not_saved(&e),
             NoteAction::Move(id) => {
@@ -966,7 +1140,8 @@ impl Window {
                     w.check(w.store.move_note(id, *project, *category));
                 });
                 let place = (note.info.project, note.info.category);
-                choose_note_place(&self.window, places, place, move |project, category| {
+                let titles = (tr!("Move Note", "Переместить заметку"), tr!("Move", "Переместить"));
+                choose_note_place(&self.window, titles, places, place, move |project, category| {
                     if (project, category) != place {
                         change(&(project, category));
                     }
@@ -980,7 +1155,10 @@ impl Window {
                 confirm(
                     &self.window,
                     tr!("Delete Note?", "Удалить заметку?"),
-                    tr!("It cannot be restored", "Восстановить её нельзя"),
+                    tr!(
+                        "It will go to the trash with its files. Public links will stop working",
+                        "Она попадёт в корзину вместе с файлами. Публичные ссылки перестанут открываться"
+                    ),
                     tr!("Delete", "Удалить"),
                     move || delete(&()),
                 );

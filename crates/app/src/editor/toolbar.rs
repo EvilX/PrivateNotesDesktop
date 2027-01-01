@@ -15,12 +15,15 @@ pub struct Toolbar {
     styles: [gtk::ToggleButton; 4],
     /// Маркированный, нумерованный, чекбоксы, цитата.
     blocks: [gtk::ToggleButton; 4],
+    markdown: gtk::ToggleButton,
+    /// Всё, чему нечего делать в исходнике.
+    formatting: Vec<gtk::Widget>,
     /// Кнопки меняет сам редактор, а не пользователь.
     updating: Rc<Cell<bool>>,
 }
 
 /// Более мелкие заголовки из чужих заметок сохраняются, но выбрать их нельзя.
-const HEADINGS: u32 = 3;
+const HEADINGS: u32 = 5;
 
 fn kind_of(index: u32) -> Kind {
     match index {
@@ -89,6 +92,23 @@ impl Toolbar {
         let updating = Rc::new(Cell::new(false));
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 2);
         bar.add_css_class("note-toolbar");
+
+        let markdown = gtk::ToggleButton::builder()
+            .label("M↓")
+            .focus_on_click(false)
+            .css_classes(["flat"])
+            .build();
+        markdown.connect_toggled({
+            let (editor, updating) = (editor.clone(), updating.clone());
+            move |button| {
+                if let Some(editor) = editor.upgrade()
+                    && !updating.get()
+                {
+                    editor.set_markdown(button.is_active());
+                }
+            }
+        });
+        bar.append(&markdown);
 
         let mut names = vec![tr!("Text", "Текст").to_owned()];
         names.extend((1..=HEADINGS).map(|i| format!("{} {i}", tr!("Heading", "Заголовок"))));
@@ -193,10 +213,17 @@ impl Toolbar {
                 }
             });
             bar.append(&button);
+            button
         };
         button("insert-link-symbolic", tr!("Link (Ctrl+K)", "Ссылка (Ctrl+K)"), Editor::ask_link);
-        button("insert-image-symbolic", tr!("Image", "Картинка"), Editor::choose_image);
-        button("mail-attachment-symbolic", tr!("Files", "Файлы"), Editor::show_files);
+        let inserts = [
+            button("insert-image-symbolic", tr!("Image", "Картинка"), Editor::choose_image),
+            button(
+                "mail-attachment-symbolic",
+                tr!("Attach Files", "Прикрепить файлы"),
+                Editor::attach_files,
+            ),
+        ];
         bar.append(&separator());
         button("edit-undo-symbolic", tr!("Undo (Ctrl+Z)", "Отменить (Ctrl+Z)"), Editor::undo);
         button(
@@ -205,13 +232,38 @@ impl Toolbar {
             Editor::redo,
         );
 
+        let kept = |widget: &gtk::Widget| {
+            widget == markdown.upcast_ref::<gtk::Widget>()
+                || inserts.iter().any(|b| widget == b.upcast_ref::<gtk::Widget>())
+        };
+        let formatting = std::iter::successors(bar.first_child(), |w| w.next_sibling())
+            .filter(|widget| !kept(widget))
+            .collect();
+
         // В узком окне панель прокручивается, а не растягивает его.
         let root = gtk::ScrolledWindow::builder()
             .vscrollbar_policy(gtk::PolicyType::Never)
             .hscrollbar_policy(gtk::PolicyType::External)
             .child(&bar)
             .build();
-        Toolbar { root, kinds, styles, blocks, updating }
+        let toolbar = Toolbar { root, kinds, styles, blocks, markdown, formatting, updating };
+        toolbar.set_markdown(false);
+        toolbar
+    }
+
+    /// Показывает, что открыт исходник: оформлять в нём нечего.
+    pub fn set_markdown(&self, on: bool) {
+        self.updating.set(true);
+        self.markdown.set_active(on);
+        self.updating.set(false);
+        let tip = if on {
+            tr!("Back to Formatted Text", "Вернуться к оформлению")
+        } else {
+            tr!("Switch to Markdown", "Переключить на Markdown")
+        };
+        self.markdown.set_tooltip_text(Some(tip));
+        self.markdown.update_property(&[gtk::accessible::Property::Label(tip)]);
+        self.formatting.iter().for_each(|widget| widget.set_visible(!on));
     }
 
     pub fn widget(&self) -> &gtk::Widget {

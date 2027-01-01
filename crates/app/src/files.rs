@@ -1,16 +1,18 @@
-//! Файлы заметки: список, добавление, открытие, сохранение и удаление.
+//! Вложения заметки: список, добавление, открытие, сохранение и удаление.
 
 use crate::dialogs::{confirm, popup_menu};
-use crate::online::{Rows, message, request, row, toast};
+use crate::online::{Rows, icon_button, message, request, row};
+use crate::size::format_size;
 use crate::tr;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use private_notes_core::http::HttpRemote;
 use private_notes_core::remote::{RAttachment, Remote, RemoteError, ServerId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 /// Имя, которое безопасно для файла на этом компьютере.
 pub fn safe_name(name: &str) -> String {
@@ -85,58 +87,86 @@ pub fn open(
     });
 }
 
-struct Files {
-    dialog: adw::PreferencesDialog,
-    remote: HttpRemote,
-    note: ServerId,
+pub enum FileEvent {
+    /// Число и общий объём файлов. `None`, пока они неизвестны.
+    Count(Option<(usize, u64)>),
+    /// Вставить файл в текст.
+    Insert(RAttachment),
+    /// Файлы выбрали кнопкой над текстом и загрузили: вставить их по порядку.
+    Uploaded(Vec<(RAttachment, Vec<u8>)>),
+    /// Перенести в другую заметку.
+    Move(RAttachment),
+    /// Файла в заметке больше нет.
+    Deleted(ServerId),
+    Message(String),
+    Close,
+}
+
+/// Ждём, пока перестанут листать заметки, чтобы не запрашивать каждую.
+const LOAD_DELAY: Duration = Duration::from_millis(200);
+
+/// Панель с файлами открытой заметки.
+pub struct Files {
+    root: gtk::ScrolledWindow,
     list: Rows,
     add: gtk::Button,
-    insert: Box<dyn Fn(RAttachment)>,
-    deleted: Box<dyn Fn(ServerId)>,
+    remote: RefCell<Option<HttpRemote>>,
+    note: Cell<Option<ServerId>>,
+    /// Для какого состояния показан список: есть ли сервер и сколько на нём картинок.
+    shown: Cell<Option<(bool, usize)>>,
+    /// Номер последнего запроса: ответы на прежние не нужны.
+    turn: Cell<u32>,
+    failed: Cell<bool>,
+    listener: Box<dyn Fn(FileEvent)>,
     this: Weak<Files>,
 }
 
-/// `insert` вставляет файл в текст, `deleted` сообщает, что на сервере его больше нет.
-pub fn show(
-    parent: &impl IsA<gtk::Widget>,
-    remote: HttpRemote,
-    note: ServerId,
-    insert: impl Fn(RAttachment) + 'static,
-    deleted: impl Fn(ServerId) + 'static,
-) -> adw::PreferencesDialog {
-    let dialog = adw::PreferencesDialog::builder().title(tr!("Files", "Файлы")).build();
-    let files = Rc::new_cyclic(|this: &Weak<Files>| Files {
-        dialog: dialog.clone(),
-        remote,
-        note,
-        list: Rows::new(""),
-        add: gtk::Button::builder()
-            .label(tr!("Add File…", "Добавить файл…"))
-            .halign(gtk::Align::Center)
-            .css_classes(["suggested-action", "pill"])
-            .build(),
-        insert: Box::new(insert),
-        deleted: Box::new(deleted),
-        this: this.clone(),
-    });
-    let buttons = adw::PreferencesGroup::new();
-    buttons.add(&files.add);
-    let page = adw::PreferencesPage::new();
-    page.add(&files.list.group);
-    page.add(&buttons);
-    dialog.add(&page);
-    let add = files.with(Files::choose);
-    files.add.connect_clicked(move |_| add());
-    files.load();
-    let owner = RefCell::new(Some(files));
-    dialog.connect_closed(move |_| {
-        owner.take();
-    });
-    dialog.present(Some(parent));
-    dialog
-}
-
 impl Files {
+    pub fn new(listener: impl Fn(FileEvent) + 'static) -> Rc<Self> {
+        let files = Rc::new_cyclic(|this: &Weak<Files>| Files {
+            root: gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).build(),
+            list: Rows::new(""),
+            add: gtk::Button::with_label(tr!("Attach Files…", "Прикрепить файлы…")),
+            remote: RefCell::default(),
+            note: Cell::default(),
+            shown: Cell::default(),
+            turn: Cell::default(),
+            failed: Cell::default(),
+            listener: Box::new(listener),
+            this: this.clone(),
+        });
+        let title = gtk::Label::builder()
+            .label(tr!("Attachments", "Вложения"))
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["heading"])
+            .build();
+        let close = files.with(|files| (files.listener)(FileEvent::Close));
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        header.append(&title);
+        header.append(&icon_button("window-close-symbolic", tr!("Close", "Закрыть"), close));
+        let add = files.with(|files| files.choose(false));
+        files.add.connect_clicked(move |_| add());
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(12)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(6)
+            .margin_bottom(12)
+            .build();
+        content.append(&header);
+        content.append(&files.add);
+        content.append(&files.list.group);
+        files.root.set_child(Some(&content));
+        files.add.set_sensitive(false);
+        files
+    }
+
+    pub fn widget(&self) -> &gtk::Widget {
+        self.root.upcast_ref()
+    }
+
     fn with(&self, run: impl Fn(&Files) + 'static) -> impl Fn() + 'static {
         let this = self.this.clone();
         move || {
@@ -146,16 +176,85 @@ impl Files {
         }
     }
 
+    fn message(&self, text: &str) {
+        (self.listener)(FileEvent::Message(text.into()));
+    }
+
+    /// Показывает файлы заметки `note`. `images` — сколько её картинок уже отправлено,
+    /// `changed` — на сервере что-то изменилось.
+    pub fn follow(
+        &self,
+        remote: Option<HttpRemote>,
+        note: Option<ServerId>,
+        images: usize,
+        changed: bool,
+    ) {
+        let online = remote.is_some();
+        let old = self.shown.replace(Some((online, images)));
+        let same = self.note.replace(note) == note && old.is_some_and(|(was, _)| was == online);
+        if same && !changed && old == Some((online, images)) {
+            return;
+        }
+        *self.remote.borrow_mut() = remote;
+        if !same {
+            self.turn.set(self.turn.get() + 1);
+            self.failed.set(false);
+            self.add.set_sensitive(online && note.is_some());
+            (self.listener)(FileEvent::Count(None));
+            self.list.show(vec![
+                row(
+                    match (online, note) {
+                        (false, _) => {
+                            tr!("There is no connection to the server", "Нет связи с сервером")
+                        }
+                        (_, None) => {
+                            tr!("The note is not on the server yet", "Заметки ещё нет на сервере")
+                        }
+                        _ => tr!("Loading…", "Загрузка…"),
+                    },
+                    "",
+                )
+                .upcast(),
+            ]);
+        }
+        if online && note.is_some() {
+            let turn = self.turn.get() + 1;
+            self.turn.set(turn);
+            let load = self.with(move |files| {
+                if files.turn.get() == turn {
+                    files.load();
+                }
+            });
+            glib::timeout_add_local_once(LOAD_DELAY, load);
+        }
+    }
+
+    /// Связь появилась: повторяет неудавшийся запрос.
+    pub fn retry(&self) {
+        if self.failed.get() {
+            self.load();
+        }
+    }
+
     fn load(&self) {
-        let (this, note) = (self.this.clone(), self.note);
+        let (Some(remote), Some(note)) = (self.remote.borrow().clone(), self.note.get()) else {
+            return;
+        };
+        let turn = self.turn.get() + 1;
+        self.turn.set(turn);
+        let this = self.this.clone();
         request(
-            &self.remote,
+            &remote,
             move |r| Ok(r.note(note)?.attachments),
             move |result| {
-                let Some(files) = this.upgrade() else { return };
+                let Some(files) = this.upgrade().filter(|f| f.turn.get() == turn) else { return };
+                files.failed.set(result.is_err());
+                let count = result.as_ref().ok();
+                let count = count.map(|l| (l.len(), l.iter().map(|file| file.size).sum()));
+                (files.listener)(FileEvent::Count(count));
                 match result {
                     Ok(list) if list.is_empty() => {
-                        let empty = row(tr!("No files yet", "Файлов пока нет"), "");
+                        let empty = row(tr!("No attachments yet", "Вложений пока нет"), "");
                         files.list.show(vec![empty.upcast()]);
                     }
                     Ok(list) => {
@@ -168,11 +267,13 @@ impl Files {
     }
 
     fn row(&self, file: RAttachment) -> gtk::Widget {
-        let row = row(&file.filename, &glib::format_size(file.size));
+        let row = row(&file.filename, &format_size(file.size));
         let icon =
             if file.is_image { "image-x-generic-symbolic" } else { "mail-attachment-symbolic" };
         row.add_prefix(&gtk::Image::from_icon_name(icon));
         row.set_activatable(true);
+        row.set_title_lines(1);
+        row.set_tooltip_text(Some(&file.filename));
         let id = file.id;
         let open = self.with(move |files| files.open(id));
         row.connect_activated(move |_| open());
@@ -197,12 +298,13 @@ impl Files {
                     item(tr!("Open", "Открыть"), |files, file| files.open(file.id)),
                     item(
                         tr!("Insert into Text", "Вставить в текст"),
-                        |files, file| {
-                            (files.insert)(file.clone());
-                            files.dialog.close();
-                        },
+                        |files, file| (files.listener)(FileEvent::Insert(file.clone())),
                     ),
                     item(tr!("Save As…", "Сохранить как…"), Self::save),
+                    item(
+                        tr!("Move to Another Note…", "Перенести в другую заметку…"),
+                        |files, file| (files.listener)(FileEvent::Move(file.clone())),
+                    ),
                     item(tr!("Delete…", "Удалить…"), Self::ask_delete),
                 ],
             );
@@ -212,56 +314,100 @@ impl Files {
     }
 
     fn open(&self, id: ServerId) {
-        let dialog = self.dialog.downgrade();
-        open(&self.dialog, &self.remote, id, move |text| {
-            if let Some(dialog) = dialog.upgrade() {
-                toast(&dialog, text);
+        let Some(remote) = self.remote.borrow().clone() else { return };
+        let this = self.this.clone();
+        open(&self.root, &remote, id, move |text| {
+            if let Some(files) = this.upgrade() {
+                files.message(text);
             }
         });
     }
 
     fn window(&self) -> Option<gtk::Window> {
-        self.dialog.root().and_downcast()
+        self.root.root().and_downcast()
     }
 
-    fn choose(&self) {
+    /// Спрашивает, какие файлы добавить к заметке. `insert` — вставить их и в текст.
+    pub fn choose(&self, insert: bool) {
+        let (Some(remote), Some(note)) = (self.remote.borrow().clone(), self.note.get()) else {
+            return;
+        };
         let (this, window) = (self.this.clone(), self.window());
         glib::spawn_future_local(async move {
-            let dialog = gtk::FileDialog::builder().title(tr!("Add File", "Добавить файл")).build();
-            let Ok(file) = dialog.open_future(window.as_ref()).await else { return };
-            let bytes = file.load_contents_future().await;
-            let Some(files) = this.upgrade() else { return };
-            match bytes {
-                Ok((bytes, _)) => {
-                    let name = file.basename().map_or("file".into(), |n| n.display().to_string());
-                    files.upload(name, bytes.to_vec());
+            let title = tr!("Attach Files", "Прикрепить файлы");
+            let dialog = gtk::FileDialog::builder().title(title).build();
+            let Ok(chosen) = dialog.open_multiple_future(window.as_ref()).await else { return };
+            let mut read = Vec::new();
+            for file in chosen.iter::<gio::File>().flatten() {
+                let name = file.basename().map_or("file".into(), |n| n.display().to_string());
+                match file.load_contents_future().await {
+                    Ok((bytes, _)) => read.push((name, bytes.to_vec())),
+                    Err(e) => {
+                        if let Some(files) = this.upgrade() {
+                            files.message(&e.to_string());
+                        }
+                    }
                 }
-                Err(e) => toast(&files.dialog, &e.to_string()),
+            }
+            if let Some(files) = this.upgrade().filter(|_| !read.is_empty()) {
+                files.upload(&remote, note, read, insert);
             }
         });
     }
 
-    fn upload(&self, name: String, bytes: Vec<u8>) {
-        let (this, note) = (self.this.clone(), self.note);
+    pub fn upload(
+        &self,
+        remote: &HttpRemote,
+        note: ServerId,
+        chosen: Vec<(String, Vec<u8>)>,
+        insert: bool,
+    ) {
+        let this = self.this.clone();
+        if insert {
+            // Панель, где видно загрузку, может быть закрыта.
+            self.message(tr!("Uploading…", "Загрузка…"));
+        }
         self.add.set_sensitive(false);
         self.add.set_label(tr!("Uploading…", "Загрузка…"));
         request(
-            &self.remote,
-            move |r| r.upload(note, &name, &bytes),
+            remote,
+            move |r| {
+                let mut sent = Vec::new();
+                for (name, bytes) in chosen {
+                    match r.upload(note, &name, &bytes) {
+                        Ok(file) => sent.push((file, bytes)),
+                        // Загруженное до сбоя уже лежит в заметке.
+                        Err(e) => return Ok((sent, Some(e))),
+                    }
+                }
+                Ok((sent, None))
+            },
             move |result| {
                 let Some(files) = this.upgrade() else { return };
-                files.add.set_sensitive(true);
-                files.add.set_label(tr!("Add File…", "Добавить файл…"));
-                match result {
-                    Ok(_) => files.load(),
-                    Err(e) => toast(&files.dialog, &message(&e)),
+                files.add.set_label(tr!("Attach Files…", "Прикрепить файлы…"));
+                files
+                    .add
+                    .set_sensitive(files.remote.borrow().is_some() && files.note.get().is_some());
+                let (sent, error) = match result {
+                    Ok((sent, error)) => (sent, error),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
+                // В другую заметку, открытую за это время, вставлять нельзя.
+                if insert && !sent.is_empty() && files.note.get() == Some(note) {
+                    (files.listener)(FileEvent::Uploaded(sent));
                 }
+                if let Some(e) = error {
+                    files.message(&message(&e));
+                }
+                // Часть файлов могла загрузиться и до ошибки.
+                files.load();
             },
         );
     }
 
     fn save(&self, file: &RAttachment) {
-        let (this, window, remote) = (self.this.clone(), self.window(), self.remote.clone());
+        let Some(remote) = self.remote.borrow().clone() else { return };
+        let (this, window) = (self.this.clone(), self.window());
         let (id, name) = (file.id, safe_name(&file.filename));
         glib::spawn_future_local(async move {
             let dialog = gtk::FileDialog::builder()
@@ -287,7 +433,7 @@ impl Files {
                             Err(e) => message(&e),
                         };
                         if let Some(files) = this.upgrade() {
-                            toast(&files.dialog, &text);
+                            files.message(&text);
                         }
                     });
                 },
@@ -298,11 +444,11 @@ impl Files {
     fn ask_delete(&self, file: &RAttachment) {
         let id = file.id;
         confirm(
-            &self.dialog,
+            &self.root,
             &tr!("Delete “{}”?", "Удалить «{}»?").replace("{}", &file.filename),
             tr!(
-                "It will also disappear from the text of the note",
-                "Он пропадёт и из текста заметки"
+                "It will go to the trash. The text of the note will no longer show it",
+                "Он попадёт в корзину. В тексте заметки его не станет видно"
             ),
             tr!("Delete", "Удалить"),
             self.with(move |files| files.delete(id)),
@@ -310,15 +456,16 @@ impl Files {
     }
 
     fn delete(&self, id: ServerId) {
+        let Some(remote) = self.remote.borrow().clone() else { return };
         let this = self.this.clone();
         request(
-            &self.remote,
+            &remote,
             move |r| r.delete_attachment(id),
             move |result| {
                 let Some(files) = this.upgrade() else { return };
                 match result {
-                    Ok(()) | Err(RemoteError::NotFound) => (files.deleted)(id),
-                    Err(e) => toast(&files.dialog, &message(&e)),
+                    Ok(()) | Err(RemoteError::NotFound) => (files.listener)(FileEvent::Deleted(id)),
+                    Err(e) => files.message(&message(&e)),
                 }
                 files.load();
             },

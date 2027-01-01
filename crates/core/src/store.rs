@@ -759,7 +759,7 @@ impl Store {
         self.write_file(server, bytes)?;
         self.conn.execute(
             "INSERT INTO attachment (id, server_id, note, filename, content_type)
-             VALUES (?1, ?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET state = 1",
+             VALUES (?1, ?1, ?2, ?3, ?4) ON CONFLICT DO UPDATE SET state = 1, note = ?2",
             params![server, note, filename, image_type(bytes)],
         )?;
         Ok(())
@@ -776,6 +776,31 @@ impl Store {
         let mut query =
             self.conn.prepare_cached("SELECT server_id FROM note WHERE id = ? AND NOT deleted")?;
         Ok(query.query_row([id], |r| r.get(0)).optional()?.flatten())
+    }
+
+    /// Заметка с этим id на сервере, если она уже есть здесь.
+    pub fn local_note(&self, server: Id) -> Result<Option<Id>> {
+        let mut query =
+            self.conn.prepare_cached("SELECT id FROM note WHERE server_id = ? AND NOT deleted")?;
+        Ok(query.query_row([server], |r| r.get(0)).optional()?)
+    }
+
+    /// Недавно изменённые заметки всех проектов, кроме ещё не отправленных на сервер.
+    pub fn recent(&self, limit: u32) -> Result<Vec<NoteInfo>> {
+        let mut query = self.conn.prepare_cached(&format!(
+            "SELECT {NOTE_INFO} FROM note WHERE NOT deleted AND server_id IS NOT NULL
+             ORDER BY updated_at DESC LIMIT ?"
+        ))?;
+        let list = query.query_map([limit], note_info)?;
+        Ok(list.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Сколько картинок заметки уже на сервере.
+    pub fn sent_images(&self, note: Id) -> Result<usize> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT count(*) FROM attachment WHERE note = ? AND server_id IS NOT NULL",
+        )?;
+        Ok(query.query_row([note], |r| r.get::<_, i64>(0))? as usize)
     }
 
     /// Принимает и локальный, и серверный id: в тексте может быть любой из них.

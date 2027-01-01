@@ -13,6 +13,8 @@ struct State {
     projects: Vec<RProject>,
     categories: Vec<RCategory>,
     notes: Vec<RNote>,
+    /// Корзина.
+    trash: Vec<RNote>,
     files: HashMap<String, Vec<u8>>,
     hooks: Vec<(&'static str, Hook)>,
     calls: Vec<&'static str>,
@@ -26,6 +28,11 @@ impl State {
     fn now(&mut self) -> String {
         self.clock += 1;
         format!("2027-01-01T00:{:02}:{:02}.000000Z", self.clock / 60, self.clock % 60)
+    }
+
+    fn discard(&mut self, gone: impl Fn(&RNote) -> bool) {
+        self.trash.extend(self.notes.iter().filter(|n| gone(n)).cloned());
+        self.notes.retain(|n| !gone(n));
     }
 
     fn subtree(&self, id: ServerId) -> Vec<ServerId> {
@@ -197,8 +204,20 @@ impl FakeRemote {
         (category.parent, category.sort) = (parent, Some(sort));
     }
 
+    pub fn trash(&self) -> Vec<RNote> {
+        self.0.lock().unwrap().trash.clone()
+    }
+
+    /// Восстановление с другого устройства.
+    pub fn take_from_trash(&self, id: ServerId) {
+        let mut state = self.0.lock().unwrap();
+        let at = state.trash.iter().position(|n| n.info.id == id).unwrap();
+        let note = state.trash.remove(at);
+        state.notes.push(note);
+    }
+
     pub fn remove_note(&self, id: ServerId) {
-        self.0.lock().unwrap().notes.retain(|n| n.info.id != id);
+        self.0.lock().unwrap().discard(|n| n.info.id == id);
     }
 
     pub fn restore(&self, note: RNote) {
@@ -209,7 +228,7 @@ impl FakeRemote {
         let mut state = self.0.lock().unwrap();
         state.projects.retain(|p| p.id != id);
         state.categories.retain(|c| c.project != id);
-        state.notes.retain(|n| n.info.project != id);
+        state.discard(|n| n.info.project == id);
     }
 
     pub fn all_notes(&self) -> Vec<RNote> {
@@ -356,7 +375,7 @@ impl Remote for FakeRemote {
         }
         let ids = state.subtree(id);
         state.categories.retain(|c| !ids.contains(&c.id));
-        state.notes.retain(|n| n.info.category.is_none_or(|c| !ids.contains(&c)));
+        state.discard(|n| n.info.category.is_some_and(|c| ids.contains(&c)));
         Ok(())
     }
 
@@ -441,6 +460,7 @@ impl Remote for FakeRemote {
             size: bytes.len() as u64,
             is_image: true,
             url: format!("/files/{id}"),
+            note: None,
         };
         state.files.insert(attachment.url.clone(), bytes.to_vec());
         let note =

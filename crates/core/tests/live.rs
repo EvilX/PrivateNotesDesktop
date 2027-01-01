@@ -193,8 +193,13 @@ fn two_devices_agree() {
     let share = a.remote.create_share(on_server, "секрет").unwrap();
     assert!(share.has_password && a.remote.shares(on_server).unwrap() == [share.clone()]);
     a.remote.delete_share(share.id).unwrap();
+    let before = a.remote.storage().unwrap();
+    assert!(before.attachments > 0 && before.text > 0 && before.notes_count > 0);
     let file = a.remote.upload(on_server, "список.txt", b"1\n2\n").unwrap();
     assert!(!file.is_image);
+    let after = a.remote.storage().unwrap();
+    assert_eq!(after.attachments, before.attachments + 4);
+    assert_eq!(after.attachments_count, before.attachments_count + 1);
     let fresh = b.remote.attachment(file.id).unwrap();
     assert_eq!(b.remote.download(&fresh.url).unwrap(), b"1\n2\n");
     a.remote.delete_attachment(file.id).unwrap();
@@ -223,6 +228,38 @@ fn two_devices_agree() {
     b.sync();
     assert_eq!(b.contents().into_keys().collect::<Vec<_>>(), ["Плита (конфликт)"]);
     assert!(b.store.categories(b.project()).unwrap().is_empty());
+
+    // Корзина: последняя правка без сети, восстановление, перенос файла.
+    let trashed = a.remote.trashed_notes().unwrap();
+    let lost = trashed.iter().find(|n| n.title == "Плита").unwrap();
+    assert_eq!(lost.place, "Дом");
+    let last = a.find("Плита (конфликт)");
+    a.store.save_note(last, "Последняя", "перед удалением\n").unwrap();
+    a.store.delete_note(last).unwrap();
+    a.sync();
+    b.sync();
+    assert!(b.contents().is_empty());
+    let trashed = a.remote.trashed_notes().unwrap();
+    let last = trashed.iter().find(|n| n.title == "Последняя").unwrap();
+    assert!(last.place_exists);
+    assert_eq!(a.remote.restore_note(last.id, None).unwrap().text, "перед удалением\n");
+    a.remote.restore_note(lost.id, None).unwrap();
+    a.sync();
+    b.sync();
+    assert_eq!(b.contents().into_keys().collect::<Vec<_>>(), ["Плита", "Последняя"]);
+    assert_eq!(a.contents(), b.contents());
+    let file = a.remote.upload(lost.id, "a.txt", b"1").unwrap();
+    assert_eq!(a.remote.move_attachment(file.id, last.id).unwrap().note, Some(last.id));
+    a.remote.delete_attachment(file.id).unwrap();
+    a.store.delete_note(a.find("Последняя")).unwrap();
+    a.sync();
+    assert!(!a.remote.trashed_files().unwrap().iter().any(|f| f.id == file.id && f.place_exists));
+    assert!(a.remote.restore_file(file.id, None).is_err());
+    assert_eq!(a.remote.restore_file(file.id, Some(lost.id)).unwrap().note, Some(lost.id));
+    assert!(a.remote.storage().unwrap().trash.unwrap() > 0);
+    a.remote.erase_note(None).unwrap();
+    a.remote.erase_file(None).unwrap();
+    assert_eq!(a.remote.storage().unwrap().trash, Some(0));
 
     // Выход отзывает сессию на сервере.
     let refresh = a.tokens.load().unwrap().refresh;

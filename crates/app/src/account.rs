@@ -1,11 +1,12 @@
-//! Аккаунт на сервере: двухфакторный вход, сессии и пароль.
+//! Аккаунт на сервере: двухфакторный вход, занятое место, сессии и пароль.
 
 use crate::dates;
 use crate::online::{Rows, icon_button, message, request, row, text_button, toast};
+use crate::size::format_size;
 use crate::tr;
 use adw::prelude::*;
 use gtk::{gdk, glib};
-use private_notes_core::http::{HttpRemote, Me, RSession, TwoFactorSetup};
+use private_notes_core::http::{HttpRemote, Me, RSession, Storage, TwoFactorSetup};
 use private_notes_core::remote::{RemoteError, ServerId};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -14,6 +15,7 @@ struct Account {
     dialog: adw::PreferencesDialog,
     remote: HttpRemote,
     two_factor: Rows,
+    storage: Rows,
     sessions: Rows,
     others: gtk::Button,
     ended: Box<dyn Fn()>,
@@ -35,6 +37,7 @@ pub fn show(
             dialog: dialog.clone(),
             remote,
             two_factor: Rows::new(tr!("Two-Factor Login", "Двухфакторный вход")),
+            storage: Rows::new(tr!("Space Used", "Занятое место")),
             sessions: Rows::new(tr!("Sessions", "Сессии")),
             others: text_button(
                 tr!("Close the Others", "Закрыть остальные"),
@@ -53,10 +56,12 @@ pub fn show(
     account.sessions.group.set_header_suffix(Some(&account.others));
     let page = adw::PreferencesPage::new();
     page.add(&account.two_factor.group);
+    page.add(&account.storage.group);
     page.add(&account.sessions.group);
     page.add(&account.password_group());
     dialog.add(&page);
     account.load_me();
+    account.load_storage();
     account.load_sessions();
     let owner = RefCell::new(Some(account));
     dialog.connect_closed(move |_| {
@@ -310,6 +315,50 @@ impl Account {
         dialog.set_extra_child(Some(&content));
         dialog.add_response("done", tr!("Done", "Готово"));
         dialog.present(Some(&self.dialog));
+    }
+
+    fn load_storage(&self) {
+        let this = self.this.clone();
+        request(&self.remote, HttpRemote::storage, move |result| {
+            let Some(account) = this.upgrade() else { return };
+            match result {
+                Ok(used) => account.show_storage(&used),
+                // Сервер старой версии не считает место.
+                Err(RemoteError::NotFound) => account.storage.group.set_visible(false),
+                Err(e) => account.storage.failed(&e, account.with(Self::load_storage)),
+            }
+        });
+    }
+
+    fn show_storage(&self, used: &Storage) {
+        let line = |title: &str, details: &str, count: u64, size: u64| {
+            let row = row(title, &details.replace("{}", &count.to_string()));
+            row.add_suffix(&gtk::Label::new(Some(&format_size(size))));
+            row.upcast()
+        };
+        let mut rows = vec![
+            line(
+                tr!("Attachments", "Вложения"),
+                tr!("Files: {}", "Файлов: {}"),
+                used.attachments_count,
+                used.attachments,
+            ),
+            line(
+                tr!("Text of notes", "Текст заметок"),
+                tr!("Notes: {}", "Заметок: {}"),
+                used.notes_count,
+                used.text,
+            ),
+        ];
+        if let Some(trash) = used.trash {
+            rows.push(line(
+                tr!("Trash", "Корзина"),
+                tr!("Notes and files: {}", "Заметок и файлов: {}"),
+                used.trash_count,
+                trash,
+            ));
+        }
+        self.storage.show(rows);
     }
 
     fn load_sessions(&self) {

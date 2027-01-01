@@ -16,6 +16,26 @@ fn login_errors_have_different_messages() {
 }
 
 #[test]
+fn sizes_are_short() {
+    use private_notes::size::format_size;
+    const KB: u64 = 1024;
+    for (bytes, text) in [
+        (0, "0KB"),
+        (3, "0.01KB"),
+        (300, "0.29KB"),
+        (KB, "1KB"),
+        (100 * KB, "100KB"),
+        (511 * KB, "511KB"),
+        (KB * KB, "1MB"),
+        (3_000_000, "2.86MB"),
+        (512 * KB * KB, "0.5GB"),
+        (5000 * KB * KB * KB, "5000GB"),
+    ] {
+        assert_eq!(format_size(bytes), text, "{bytes}");
+    }
+}
+
+#[test]
 fn status_shows_only_what_matters() {
     use private_notes::window::status_text;
     use private_notes_core::store::Pending;

@@ -1,8 +1,10 @@
 //! Клиент REST API: вход, обновление токенов, разбор ошибок.
 
 mod account;
+mod trash;
 
-pub use account::{Me, RSession, RShare, TwoFactorSetup};
+pub use account::{Me, RSession, RShare, Storage, TwoFactorSetup};
+pub use trash::{TrashedFile, TrashedNote};
 
 use crate::remote::*;
 use crate::store::{Category, Project};

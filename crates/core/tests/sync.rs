@@ -795,3 +795,61 @@ fn foreign_move_out_of_a_deleted_project() {
     assert_eq!(remote.note(server).unwrap().text, "мой");
     assert_eq!(device.store.projects().unwrap().len(), 1);
 }
+
+/// В корзину на сервере попадает то, что было в заметке перед удалением.
+#[test]
+fn offline_edits_reach_the_trash() {
+    for place in ["note", "category", "project"] {
+        let remote = FakeRemote::new();
+        let project = remote.add_project("Дом");
+        let category = remote.add_category(project, None, "Кухня");
+        remote.add_note(project, Some(category), "t", "старый");
+        let device = Device::new();
+        device.sync(&remote);
+        let (store, note) = (&device.store, device.note_id("t"));
+        store.save_note(note, "t", "новый").unwrap();
+        let category = store.categories(device.project()).unwrap()[0].id;
+        let fresh = store.create_note(device.project(), Some(category)).unwrap();
+        let image = store.add_image(fresh, "a.png", PNG).unwrap();
+        store.save_note(fresh, "свежая", &format!("![a](attachment:{image})")).unwrap();
+        // Пустую заметку создали и передумали.
+        let empty = store.create_note(device.project(), Some(category)).unwrap();
+        store.delete_note(empty).unwrap();
+        match place {
+            "note" => [note, fresh].iter().for_each(|id| store.delete_note(*id).unwrap()),
+            "category" => store.delete_category(category).unwrap(),
+            _ => store.delete_project(device.project()).unwrap(),
+        }
+        device.sync(&remote);
+        let mut trash = remote.trash();
+        trash.sort_by_key(|n| n.info.title.clone());
+        assert_eq!(trash.len(), 2, "{place}");
+        assert_eq!(trash[1].text, format!("![a](attachment:{})", trash[1].attachments[0].id));
+        assert_eq!((trash[0].info.title.as_str(), trash[0].text.as_str()), ("t", "новый"));
+        assert!(remote.all_notes().is_empty(), "{place}");
+        assert_eq!(store.pending().unwrap().count, 0);
+    }
+}
+
+/// Отказ сервера принять последнюю правку не мешает удалить заметку.
+#[test]
+fn rejected_edit_does_not_block_deletion() {
+    let (device, remote, _, note) = shared();
+    device.store.save_note(note, "t", &"я".repeat(1_000_001)).unwrap();
+    device.store.delete_note(note).unwrap();
+    device.sync(&remote);
+    assert_eq!(remote.trash().len(), 1);
+    assert_eq!(device.store.pending().unwrap().count, 0);
+}
+
+#[test]
+fn restored_note_returns_here() {
+    let (device, remote, server, note) = shared();
+    device.store.delete_note(note).unwrap();
+    device.sync(&remote);
+    assert_eq!(device.store.local_note(server).unwrap(), None);
+    remote.take_from_trash(server);
+    device.sync(&remote);
+    assert_eq!(device.notes().len(), 1);
+    assert_eq!(device.store.local_note(server).unwrap(), Some(device.note_id("t")));
+}

@@ -46,6 +46,7 @@ pub(crate) struct NoteToSend {
     pub server_id: Option<ServerId>,
     pub version: u32,
     pub rev: i64,
+    pub deleted: bool,
     pub fields: NoteFields,
     /// Отличия от того, что на сервере.
     pub patch: NotePatch,
@@ -207,6 +208,16 @@ impl Store {
         Ok(list.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Удалённые здесь заметки, последний текст которых сервер ещё не видел.
+    pub(crate) fn deleted_edits(&self) -> Result<Vec<Id>> {
+        let mut query = self.conn.prepare_cached(
+            "SELECT id FROM note WHERE dirty AND deleted
+             AND (title IS NOT ifnull(base_title, '') OR text IS NOT ifnull(base_text, ''))",
+        )?;
+        let list = query.query_map([], |r| r.get(0))?;
+        Ok(list.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// `None`, если отправлять нечего или место заметки ещё не на сервере.
     pub(crate) fn note_to_send(&self, id: Id) -> Result<Option<NoteToSend>> {
         let note = self
@@ -214,10 +225,10 @@ impl Store {
             .query_row(
                 "SELECT n.server_id, n.version, n.rev, p.server_id, c.server_id, n.title, n.text,
                    n.pinned, n.category IS NOT n.base_category, n.base_title, n.base_text,
-                   n.base_pinned, n.project IS NOT n.base_project
+                   n.base_pinned, n.project IS NOT n.base_project, n.deleted
                  FROM note n JOIN project p ON p.id = n.project
                  LEFT JOIN category c ON c.id = n.category
-                 WHERE n.id = ? AND n.dirty AND NOT n.deleted AND p.server_id IS NOT NULL
+                 WHERE n.id = ? AND n.dirty AND p.server_id IS NOT NULL
                    AND (n.category IS NULL OR c.server_id IS NOT NULL)",
                 [id],
                 |r| {
@@ -231,15 +242,18 @@ impl Store {
                     let moved: (bool, bool) = (r.get(12)?, r.get(8)?);
                     let (title, text, pinned): (String, String, bool) =
                         (r.get(9)?, r.get(10)?, r.get(11)?);
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, fields, moved, title, text, pinned))
+                    let sent = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(13)?);
+                    Ok((sent, fields, moved, title, text, pinned))
                 },
             )
             .optional()?;
-        let Some((server_id, version, rev, mut fields, moved, title, text, pinned)) = note else {
+        let Some((sent, mut fields, moved, title, text, pinned)) = note else {
             return Ok(None);
         };
         fields.text = resolve_images(&self.conn, id, &fields.text)?;
-        let (new_project, new_category) = moved;
+        let (server_id, version, rev, deleted): (Option<ServerId>, u32, i64, bool) = sent;
+        // Удалённую переносить незачем: важен только её текст.
+        let (new_project, new_category) = if deleted { (false, false) } else { moved };
         let mut patch = NotePatch {
             project: new_project.then_some(fields.project),
             // Без категории сервер при смене проекта оставил бы заметку вне категорий.
@@ -252,7 +266,7 @@ impl Store {
             // Правку вернули назад. Пустой запрос поменял бы дату.
             patch.pinned = Some(fields.pinned);
         }
-        Ok(Some(NoteToSend { server_id, version, rev, fields, patch }))
+        Ok(Some(NoteToSend { server_id, version, rev, deleted, fields, patch }))
     }
 
     /// Картинки из текста заметки, которых ещё нет на сервере.

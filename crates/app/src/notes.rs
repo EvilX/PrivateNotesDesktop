@@ -292,7 +292,7 @@ impl Notes {
                 item(tr!("Pin", "Закрепить"), |id| NoteAction::Pin(id, true))
             },
             item(tr!("Public Links…", "Публичные ссылки…"), NoteAction::Share),
-            item(tr!("Files…", "Файлы…"), NoteAction::Files),
+            item(tr!("Attachments…", "Вложения…"), NoteAction::Files),
             item(tr!("Move to…", "Переместить в…"), NoteAction::Move),
             item(tr!("Delete…", "Удалить…"), NoteAction::Delete),
         ]

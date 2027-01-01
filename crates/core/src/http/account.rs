@@ -30,6 +30,20 @@ pub struct Me {
     pub recovery_codes_left: u32,
 }
 
+/// Занятое место в байтах. `text` — только текст заметок, без заголовков.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Storage {
+    pub attachments: u64,
+    pub attachments_count: u64,
+    pub text: u64,
+    pub notes_count: u64,
+    /// Нет у серверов без корзины.
+    #[serde(default)]
+    pub trash: Option<u64>,
+    #[serde(default)]
+    pub trash_count: u64,
+}
+
 #[derive(Clone, PartialEq, Deserialize)]
 pub struct TwoFactorSetup {
     pub secret: String,
@@ -69,6 +83,10 @@ impl HttpRemote {
 
     pub fn me(&self) -> Result<Me> {
         self.get("/me")
+    }
+
+    pub fn storage(&self) -> Result<Storage> {
+        self.get("/me/storage")
     }
 
     pub fn sessions(&self) -> Result<Vec<RSession>> {

@@ -15,6 +15,16 @@
   <url type="homepage">https://github.com/EvilX/PrivateNotesDesktop</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.5.0" date="2027-01-01">
+      <description>
+        <ul>
+          <li>Trash for deleted notes and files (needs an updated server)</li>
+          <li>Attachments panel: insert, save and move files between notes</li>
+          <li>Used space in the account, headings 4 and 5, Markdown mode</li>
+          <li>Configurable keyboard shortcuts, Alt+1…9 for projects</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2027-01-01">
       <description>
         <ul>
