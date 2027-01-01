@@ -17,7 +17,12 @@ pub type Id = uuid::Uuid;
 pub const MAX_CATEGORY_DEPTH: usize = 3;
 pub const DEFAULT_COLOR: &str = "#607D8B";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+/// Из версии 1 в 2. Порядок придёт с первой же синхронизацией.
+const ADD_SORT: &str = "
+ALTER TABLE project ADD COLUMN sort INTEGER;
+ALTER TABLE category ADD COLUMN sort INTEGER;
+";
 const SCHEMA: &str = "
 CREATE TABLE project (
     id BLOB PRIMARY KEY,
@@ -26,6 +31,8 @@ CREATE TABLE project (
     color TEXT NOT NULL,
     icon TEXT NOT NULL,
     description TEXT NOT NULL,
+    -- NULL: место ещё не известно, стоит последним.
+    sort INTEGER,
     dirty INTEGER NOT NULL DEFAULT 0,
     rev INTEGER NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
@@ -39,6 +46,7 @@ CREATE TABLE category (
     name TEXT NOT NULL,
     color TEXT NOT NULL,
     icon TEXT NOT NULL,
+    sort INTEGER,
     dirty INTEGER NOT NULL DEFAULT 0,
     rev INTEGER NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
@@ -128,6 +136,8 @@ pub struct Project {
     pub color: String,
     pub icon: String,
     pub description: String,
+    /// Место среди соседей, по возрастанию.
+    pub sort: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +148,7 @@ pub struct Category {
     pub name: String,
     pub color: String,
     pub icon: String,
+    pub sort: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -208,6 +219,7 @@ fn project(row: &Row) -> rusqlite::Result<Project> {
         color: row.get("color")?,
         icon: row.get("icon")?,
         description: row.get("description")?,
+        sort: row.get("sort")?,
     })
 }
 
@@ -219,6 +231,7 @@ fn category(row: &Row) -> rusqlite::Result<Category> {
         name: row.get("name")?,
         color: row.get("color")?,
         icon: row.get("icon")?,
+        sort: row.get("sort")?,
     })
 }
 
@@ -241,8 +254,64 @@ pub(crate) fn image_type(bytes: &[u8]) -> &'static str {
     }
 }
 
+const SORT_STEP: i64 = 10;
+const SORT_MAX: i64 = i32::MAX as i64;
+
+/// Какие номера изменить, чтобы `id` встал среди `others` на место `index`. Обычно
+/// хватает его самого: он попадает в промежуток между соседями. Так же считает
+/// веб-клиент.
+fn arrange(others: &[(Id, Option<i64>)], id: Id, index: usize) -> Vec<(Id, i64)> {
+    if others.iter().all(|(_, sort)| sort.is_some()) {
+        let before = index.checked_sub(1).and_then(|i| others[i].1);
+        let after = others.get(index).and_then(|o| o.1);
+        let sort = match (before, after) {
+            (None, after) => after.unwrap_or(2 * SORT_STEP) - SORT_STEP,
+            (Some(before), None) => before + SORT_STEP,
+            (Some(before), Some(after)) => (before + after).div_euclid(2),
+        };
+        let fits = before.is_none_or(|b| sort > b) && after.is_none_or(|a| sort < a);
+        if fits && sort.abs() <= SORT_MAX {
+            return vec![(id, sort)];
+        }
+    }
+    let mut all = others.to_vec();
+    all.insert(index, (id, None));
+    let numbered = all.into_iter().zip(1..).map(|((id, old), i)| (id, old, i * SORT_STEP));
+    numbered.filter(|(_, old, sort)| *old != Some(*sort)).map(|(id, _, sort)| (id, sort)).collect()
+}
+
 fn changed(rows: usize) -> Result<()> {
     if rows == 0 { Err(Error::NotFound) } else { Ok(()) }
+}
+
+fn set_sort(tx: &Transaction, table: Table, places: &[(Id, i64)]) -> Result<()> {
+    for (id, sort) in places {
+        tx.execute(
+            &format!(
+                "UPDATE {} SET sort = ?2, dirty = 1, rev = rev + 1, error = NULL WHERE id = ?1",
+                table.name()
+            ),
+            params![id, sort],
+        )?;
+    }
+    Ok(())
+}
+
+/// Можно ли положить категорию `id` в `parent`: не в себя и не глубже трёх уровней.
+pub fn check_place(all: &[Category], id: Id, parent: Option<Id>) -> Result<()> {
+    fn height(all: &[Category], id: Id) -> usize {
+        let children = all.iter().filter(|c| c.parent == Some(id));
+        1 + children.map(|c| height(all, c.id)).max().unwrap_or(0)
+    }
+    let (mut depth, mut current) = (0, parent);
+    while let Some(above) = current {
+        if above == id {
+            return Err(Error::TooDeep);
+        }
+        depth += 1;
+        current = all.iter().find(|c| c.id == above).ok_or(Error::NotFound)?.parent;
+    }
+    if depth + height(all, id) > MAX_CATEGORY_DEPTH { Err(Error::TooDeep) } else { Ok(()) }
 }
 
 impl Store {
@@ -262,8 +331,8 @@ impl Store {
         if version > SCHEMA_VERSION {
             return Err(Error::NewerSchema);
         }
-        if version == 0 {
-            tx.execute_batch(SCHEMA)?;
+        if version < SCHEMA_VERSION {
+            tx.execute_batch(if version == 0 { SCHEMA } else { ADD_SORT })?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -284,7 +353,7 @@ impl Store {
     pub fn projects(&self) -> Result<Vec<Project>> {
         let mut query = self.conn.prepare_cached("SELECT * FROM project WHERE NOT deleted")?;
         let mut list = query.query_map([], project)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        list.sort_by_cached_key(|p| (sort_key(&p.name), p.id));
+        list.sort_by_cached_key(|p| (p.sort.unwrap_or(i64::MAX), sort_key(&p.name), p.id));
         Ok(list)
     }
 
@@ -306,6 +375,19 @@ impl Store {
         )?)
     }
 
+    /// Ставит проект на место `index`, считая без него самого.
+    pub fn place_project(&self, id: Id, index: usize) -> Result<()> {
+        let tx = self.write()?;
+        let all = self.projects()?;
+        let old = all.iter().position(|p| p.id == id).ok_or(Error::NotFound)?;
+        let others: Vec<_> = all.iter().filter(|p| p.id != id).map(|p| (p.id, p.sort)).collect();
+        let index = index.min(others.len());
+        if index != old {
+            set_sort(&tx, Table::Project, &arrange(&others, id, index))?;
+        }
+        Ok(tx.commit()?)
+    }
+
     pub fn delete_project(&self, id: Id) -> Result<()> {
         let tx = self.write()?;
         for sql in [
@@ -323,7 +405,7 @@ impl Store {
             self.conn.prepare_cached("SELECT * FROM category WHERE project = ? AND NOT deleted")?;
         let mut list =
             query.query_map([project], category)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        list.sort_by_cached_key(|c| (sort_key(&c.name), c.id));
+        list.sort_by_cached_key(|c| (c.sort.unwrap_or(i64::MAX), sort_key(&c.name), c.id));
         Ok(list)
     }
 
@@ -358,6 +440,30 @@ impl Store {
              WHERE id = ?1 AND NOT deleted",
             params![id, name],
         )?)
+    }
+
+    /// Ставит категорию внутрь `parent` на место `index`, считая без неё самой.
+    /// Без `index` — последней.
+    pub fn place_category(&self, id: Id, parent: Option<Id>, index: Option<usize>) -> Result<()> {
+        let tx = self.write()?;
+        let project: Id = tx
+            .query_row("SELECT project FROM category WHERE id = ?", [id], |r| r.get(0))
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        let all = self.categories(project)?;
+        let moved = all.iter().find(|c| c.id == id).ok_or(Error::NotFound)?;
+        check_place(&all, id, parent)?;
+        let siblings: Vec<_> = all.iter().filter(|c| c.parent == parent).collect();
+        let others: Vec<_> =
+            siblings.iter().filter(|c| c.id != id).map(|c| (c.id, c.sort)).collect();
+        let index = index.unwrap_or(others.len()).min(others.len());
+        if siblings.iter().position(|c| c.id == id) != Some(index) {
+            if moved.parent != parent {
+                tx.execute("UPDATE category SET parent = ?2 WHERE id = ?1", params![id, parent])?;
+            }
+            set_sort(&tx, Table::Category, &arrange(&others, id, index))?;
+        }
+        Ok(tx.commit()?)
     }
 
     pub fn delete_category(&self, id: Id) -> Result<()> {

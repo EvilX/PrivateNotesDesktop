@@ -1,4 +1,4 @@
-use private_notes_core::store::{Error, NoteFilter, Store};
+use private_notes_core::store::{Category, Error, Id, NoteFilter, Store};
 use std::os::unix::fs::PermissionsExt;
 
 fn open() -> (tempfile::TempDir, Store) {
@@ -163,4 +163,81 @@ fn wipe_removes_everything() {
     assert!(store.projects().unwrap().is_empty());
     assert_eq!(store.pending().unwrap().count, 0);
     assert_eq!(std::fs::read_dir(dir.path().join("data/files")).unwrap().count(), 0);
+}
+
+fn project_names(store: &Store) -> Vec<String> {
+    store.projects().unwrap().into_iter().map(|p| p.name).collect()
+}
+
+/// Имена категорий по порядку, вложенные с отступом.
+fn tree(store: &Store, project: Id) -> Vec<String> {
+    let all = store.categories(project).unwrap();
+    fn add(all: &[Category], parent: Option<Id>, depth: usize, out: &mut Vec<String>) {
+        for c in all.iter().filter(|c| c.parent == parent) {
+            out.push(format!("{}{}", " ".repeat(depth), c.name));
+            add(all, Some(c.id), depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    add(&all, None, 0, &mut out);
+    out
+}
+
+#[test]
+fn projects_are_placed_by_hand() {
+    let (_dir, store) = open();
+    let ids: Vec<Id> = ["a", "b", "c", "d"].map(|n| store.create_project(n).unwrap()).into();
+    store.place_project(ids[3], 0).unwrap();
+    assert_eq!(project_names(&store), ["d", "a", "b", "c"]);
+    // Между соседями каждый раз остаётся всё меньше места.
+    for _ in 0..20 {
+        store.place_project(ids[0], 2).unwrap();
+        store.place_project(ids[1], 2).unwrap();
+    }
+    assert_eq!(project_names(&store), ["d", "a", "b", "c"]);
+    store.place_project(ids[3], 99).unwrap();
+    assert_eq!(project_names(&store), ["a", "b", "c", "d"]);
+    store.create_project("0").unwrap();
+    assert_eq!(project_names(&store), ["a", "b", "c", "d", "0"]);
+}
+
+#[test]
+fn categories_are_placed_by_hand() {
+    let (_dir, store) = open();
+    let project = store.create_project("p").unwrap();
+    let new = |parent, name| store.create_category(project, parent, name).unwrap();
+    let a = new(None, "a");
+    let b = new(None, "b");
+    let c = new(None, "c");
+    let a1 = new(Some(a), "a1");
+    store.place_category(c, None, Some(0)).unwrap();
+    assert_eq!(tree(&store, project), ["c", "a", " a1", "b"]);
+    store.place_category(b, Some(a), Some(0)).unwrap();
+    assert_eq!(tree(&store, project), ["c", "a", " b", " a1"]);
+    store.place_category(a, Some(c), None).unwrap();
+    assert_eq!(tree(&store, project), ["c", " a", "  b", "  a1"]);
+    assert!(matches!(store.place_category(c, Some(a1), None), Err(Error::TooDeep)));
+    assert!(matches!(store.place_category(b, Some(a1), None), Err(Error::TooDeep)));
+    store.place_category(a1, None, None).unwrap();
+    assert_eq!(tree(&store, project), ["c", " a", "  b", "a1"]);
+}
+
+/// База первой версии открывается, данные на месте.
+#[test]
+fn old_database_gets_the_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.create_project("a").unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(dir.path().join("notes.db")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE project DROP COLUMN sort; ALTER TABLE category DROP COLUMN sort;
+         PRAGMA user_version = 1;",
+    )
+    .unwrap();
+    drop(db);
+    let store = Store::open(dir.path()).unwrap();
+    let b = store.create_project("b").unwrap();
+    store.place_project(b, 0).unwrap();
+    assert_eq!(project_names(&store), ["b", "a"]);
 }

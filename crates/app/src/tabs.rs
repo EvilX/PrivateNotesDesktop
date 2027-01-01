@@ -1,5 +1,6 @@
 //! Полоса вкладок проектов: если они не помещаются, её можно прокрутить.
 
+use crate::dragging::{self, Dragged, Zone, Zones};
 use crate::tr;
 use adw::prelude::*;
 use gtk::{gdk, glib};
@@ -12,6 +13,8 @@ const MAX_NAME: usize = 32;
 
 pub enum TabAction {
     Select(Id),
+    /// Поставить проект на место, считая без него самого.
+    Place(Id, usize),
     Menu(Id, gtk::ToggleButton, Option<(f64, f64)>),
 }
 
@@ -23,6 +26,9 @@ pub struct Tabs {
     right: gtk::Button,
     animation: RefCell<Option<adw::TimedAnimation>>,
     update_queued: Cell<bool>,
+    /// Проект, к которому полоса уже прокручена.
+    revealed: Cell<Option<Id>>,
+    dragged: Dragged,
     listener: Box<dyn Fn(TabAction)>,
     this: Weak<Tabs>,
 }
@@ -79,6 +85,8 @@ impl Tabs {
             right: arrow("go-next-symbolic", tr!("Scroll Right", "Прокрутить вправо")),
             animation: RefCell::default(),
             update_queued: Cell::new(false),
+            revealed: Cell::new(None),
+            dragged: Dragged::default(),
             listener: Box::new(listener),
             this: this.clone(),
         });
@@ -86,6 +94,15 @@ impl Tabs {
         tabs.root.append(&tabs.scroll);
         tabs.root.append(&tabs.right);
         for (button, direction) in [(&tabs.left, -1.0), (&tabs.right, 1.0)] {
+            // Вкладку можно донести и туда, где её место ещё не видно.
+            let hover = gtk::DropControllerMotion::new();
+            let weak = button.downgrade();
+            hover.connect_enter(move |_, _, _| {
+                if let Some(button) = weak.upgrade() {
+                    button.emit_clicked();
+                }
+            });
+            button.add_controller(hover);
             let this = tabs.this.clone();
             button.connect_clicked(move |_| {
                 if let Some(tabs) = this.upgrade() {
@@ -127,6 +144,11 @@ impl Tabs {
         self.root.upcast_ref()
     }
 
+    /// Показать текущую вкладку, когда список обновится.
+    pub fn reveal_later(&self) {
+        self.revealed.set(None);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.list.first_child().is_none()
     }
@@ -153,6 +175,7 @@ impl Tabs {
             let this = self.this.clone();
             tab.connect_toggled(move |tab| {
                 if let Some(tabs) = this.upgrade().filter(|_| tab.is_active()) {
+                    tabs.revealed.set(Some(id));
                     tabs.reveal(tab);
                     (tabs.listener)(TabAction::Select(id));
                 }
@@ -164,8 +187,29 @@ impl Tabs {
                     (tabs.listener)(TabAction::Menu(id, tab, at));
                 }
             });
+            dragging::source(&tab, &self.dragged, id);
+            let ids: Vec<Id> = projects.iter().map(|p| p.id).collect();
+            let this = self.this.clone();
+            dragging::target(
+                &tab,
+                true,
+                &self.dragged,
+                move |dragged, _| {
+                    let other = dragged != id;
+                    Zones { before: other, inside: false, after: other }
+                },
+                move |dragged, zone| {
+                    let place =
+                        ids.iter().filter(|other| **other != dragged).position(|o| *o == id);
+                    if let (Some(tabs), Some(place)) = (this.upgrade(), place) {
+                        let place = place + (zone == Zone::After) as usize;
+                        (tabs.listener)(TabAction::Place(dragged, place));
+                    }
+                },
+            );
             self.list.append(&tab);
-            if current == Some(id) {
+            // Обновление списка не должно уводить от места, куда прокрутил человек.
+            if current == Some(id) && self.revealed.replace(current) != current {
                 self.reveal(&tab);
             }
             group = Some(tab);

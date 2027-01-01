@@ -101,7 +101,10 @@ impl FakeRemote {
 
     pub fn add_project(&self, name: &str) -> ServerId {
         let id = ServerId::new_v4();
-        self.0.lock().unwrap().projects.push(RProject {
+        let mut state = self.0.lock().unwrap();
+        let sort = state.projects.iter().filter_map(|p| p.sort).max().unwrap_or(0) + 10;
+        state.projects.push(RProject {
+            sort: Some(sort),
             id,
             name: name.into(),
             color: "#607D8B".into(),
@@ -118,7 +121,12 @@ impl FakeRemote {
         name: &str,
     ) -> ServerId {
         let id = ServerId::new_v4();
-        self.0.lock().unwrap().categories.push(RCategory {
+        let mut state = self.0.lock().unwrap();
+        let siblings =
+            state.categories.iter().filter(|c| c.project == project && c.parent == parent);
+        let sort = siblings.filter_map(|c| c.sort).max().unwrap_or(0) + 10;
+        state.categories.push(RCategory {
+            sort: Some(sort),
             id,
             project,
             parent,
@@ -164,6 +172,13 @@ impl FakeRemote {
         note.text = text.into();
         note.info.version += 1;
         note.info.updated_at = now;
+    }
+
+    /// Перестановка с другого устройства.
+    pub fn place_category(&self, id: ServerId, parent: Option<ServerId>, sort: i64) {
+        let mut state = self.0.lock().unwrap();
+        let category = state.categories.iter_mut().find(|c| c.id == id).unwrap();
+        (category.parent, category.sort) = (parent, Some(sort));
     }
 
     pub fn remove_note(&self, id: ServerId) {
@@ -220,6 +235,7 @@ impl Remote for FakeRemote {
         let project =
             state.projects.iter_mut().find(|x| x.id == id).ok_or(RemoteError::NotFound)?;
         project.name = p.name.clone();
+        project.sort = p.sort.or(project.sort);
         Ok(())
     }
 
@@ -243,7 +259,20 @@ impl Remote for FakeRemote {
         if !state.projects.iter().any(|p| p.id == project) {
             return Err(RemoteError::NotFound);
         }
-        Ok(state.categories.iter().filter(|c| c.project == project).cloned().collect())
+        // Как настоящий сервер: родители раньше вложенных, соседи по порядку.
+        fn add(all: &[RCategory], parent: Option<ServerId>, out: &mut Vec<RCategory>) {
+            let mut level: Vec<_> = all.iter().filter(|c| c.parent == parent).collect();
+            level.sort_by_key(|c| (c.sort, c.name.clone()));
+            for category in level {
+                out.push(category.clone());
+                add(all, Some(category.id), out);
+            }
+        }
+        let all: Vec<_> =
+            state.categories.iter().filter(|c| c.project == project).cloned().collect();
+        let mut out = Vec::new();
+        add(&all, None, &mut out);
+        Ok(out)
     }
 
     fn create_category(
@@ -287,10 +316,17 @@ impl Remote for FakeRemote {
     ) -> Result<(), RemoteError> {
         self.call("update_category")?;
         let mut state = self.0.lock().unwrap();
+        if parent.is_some_and(|p| state.subtree(id).contains(&p)) {
+            return Err(RemoteError::Rejected {
+                code: "category_cycle".into(),
+                detail: String::new(),
+            });
+        }
         let category =
             state.categories.iter_mut().find(|x| x.id == id).ok_or(RemoteError::NotFound)?;
         category.name = c.name.clone();
         category.parent = parent;
+        category.sort = c.sort.or(category.sort);
         Ok(())
     }
 

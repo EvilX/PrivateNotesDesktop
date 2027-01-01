@@ -32,6 +32,8 @@ type Result<T> = std::result::Result<T, SyncError>;
 enum Refusal {
     NotFound,
     Conflict,
+    /// Сюда категорию не положить: на сервере дерево другое.
+    BadPlace(String),
     /// Без правки повторять бесполезно.
     Rejected(String),
     /// Сбой сервера, получится позже.
@@ -96,6 +98,11 @@ impl Cycle<'_> {
                 if code == "server_error" || code == "storage_unavailable" =>
             {
                 Refusal::Later
+            }
+            Err(RemoteError::Rejected { code, detail })
+                if code == "category_cycle" || code == "category_too_deep" =>
+            {
+                Refusal::BadPlace(detail)
             }
             Err(RemoteError::Rejected { detail, .. }) => Refusal::Rejected(detail),
         }))
@@ -172,7 +179,24 @@ impl Cycle<'_> {
     fn push_categories(&self) -> Result<()> {
         // Каждая созданная категория открывает дорогу вложенным.
         let mut seen = HashSet::new();
-        while let Some(item) = self.store.category_to_send(&seen)? {
+        // Перестановка могла стать возможной после отправки остальных.
+        let (mut refused, mut progress) = (Vec::new(), false);
+        loop {
+            let Some(item) = self.store.category_to_send(&seen)? else {
+                if refused.is_empty() {
+                    break;
+                }
+                for id in refused.drain(..) {
+                    if progress {
+                        seen.remove(&id);
+                    } else {
+                        // Место занял кто-то другой: остаётся порядок сервера.
+                        self.store.clear_dirty(Table::Category, id)?;
+                    }
+                }
+                progress = false;
+                continue;
+            };
             let c = &item.category;
             seen.insert(c.id);
             let result = match item.server_id {
@@ -183,6 +207,11 @@ impl Cycle<'_> {
                     self.split(|r| r.update_category(server, item.parent, c))?.map(|()| server)
                 }
             };
+            if matches!(result, Err(Refusal::BadPlace(_))) && item.server_id.is_some() {
+                refused.push(c.id);
+                continue;
+            }
+            progress |= result.is_ok();
             self.finish(Table::Category, c.id, item.rev, result)?;
         }
         Ok(())
@@ -198,7 +227,9 @@ impl Cycle<'_> {
         match result {
             Ok(server) => self.store.sent(table, id, server, rev)?,
             Err(Refusal::NotFound) => self.store.clear_dirty(table, id)?,
-            Err(Refusal::Rejected(e)) => self.store.set_error(table, id, Some(rev), &e)?,
+            Err(Refusal::Rejected(e) | Refusal::BadPlace(e)) => {
+                self.store.set_error(table, id, Some(rev), &e)?
+            }
             Err(Refusal::Later | Refusal::Conflict) => return Ok(()),
         }
         (self.on_change)();
@@ -250,7 +281,7 @@ impl Cycle<'_> {
                     self.store.note_gone(server)?;
                     continue;
                 }
-                Err(Refusal::Rejected(e)) => {
+                Err(Refusal::Rejected(e) | Refusal::BadPlace(e)) => {
                     self.store.set_error(Table::Note, id, Some(note.rev), &e)?
                 }
                 Err(Refusal::Later) => return Ok(()),
@@ -307,7 +338,9 @@ impl Cycle<'_> {
             };
             match result {
                 Ok(()) | Err(Refusal::NotFound) => self.store.purge(table, id)?,
-                Err(Refusal::Rejected(e)) => self.store.set_error(table, id, None, &e)?,
+                Err(Refusal::Rejected(e) | Refusal::BadPlace(e)) => {
+                    self.store.set_error(table, id, None, &e)?
+                }
                 Err(Refusal::Later | Refusal::Conflict) => continue,
             }
             (self.on_change)();

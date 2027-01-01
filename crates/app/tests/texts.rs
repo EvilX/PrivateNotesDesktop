@@ -65,3 +65,17 @@ fn tab_shows_at_most_32_characters() {
     assert_eq!(short_name(&fits), fits);
     assert_eq!(short_name(&"я".repeat(33)), format!("{}…", "я".repeat(31)));
 }
+
+#[test]
+fn drop_zones() {
+    use private_notes::dragging::{Zone, Zones};
+    let beside = Zones { before: true, inside: false, after: true };
+    assert_eq!(beside.pick(0.4), Some(Zone::Before));
+    assert_eq!(beside.pick(0.6), Some(Zone::After));
+    let all = Zones { inside: true, ..beside };
+    assert_eq!(all.pick(0.1), Some(Zone::Before));
+    assert_eq!(all.pick(0.5), Some(Zone::Inside));
+    assert_eq!(all.pick(0.9), Some(Zone::After));
+    assert_eq!(Zones { inside: true, ..Zones::default() }.pick(0.0), Some(Zone::Inside));
+    assert_eq!(Zones::default().pick(0.5), None);
+}

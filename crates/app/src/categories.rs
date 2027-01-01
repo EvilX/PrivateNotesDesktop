@@ -1,9 +1,10 @@
 //! Дерево категорий проекта.
 
 use crate::dialogs::{MenuItem, on_context_menu, popup_menu};
+use crate::dragging::{self, Dragged, Zone, Zones};
 use crate::tr;
 use gtk::prelude::*;
-use private_notes_core::store::{Category, Id, MAX_CATEGORY_DEPTH, NoteFilter};
+use private_notes_core::store::{Category, Id, MAX_CATEGORY_DEPTH, NoteFilter, check_place};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
@@ -12,6 +13,11 @@ pub enum CategoryAction {
     Select(NoteFilter),
     New(Option<Id>),
     Rename(Id),
+    /// Спросить, куда вложить категорию.
+    Move(Id),
+    /// Положить категорию внутрь другой (или на верхний уровень) на место, считая без
+    /// неё самой. Без места — последней.
+    Place(Id, Option<Id>, Option<usize>),
     Delete(Id),
 }
 
@@ -24,6 +30,7 @@ pub struct Categories {
     selected: Cell<NoteFilter>,
     collapsed: RefCell<HashSet<Id>>,
     updating: Cell<bool>,
+    dragged: Dragged,
     listener: Box<dyn Fn(CategoryAction)>,
     this: Weak<Categories>,
 }
@@ -68,6 +75,7 @@ impl Categories {
             selected: Cell::new(NoteFilter::All),
             collapsed: RefCell::default(),
             updating: Cell::new(false),
+            dragged: Dragged::default(),
             listener: Box::new(listener),
             this: this.clone(),
         });
@@ -87,6 +95,24 @@ impl Categories {
                 .vexpand(true)
                 .child(&tree.list)
                 .build(),
+        );
+        // Мимо строк: категория становится последней на верхнем уровне.
+        let (this, action) = (tree.this.clone(), tree.this.clone());
+        dragging::target(
+            &tree.list,
+            false,
+            &tree.dragged,
+            move |id, y| {
+                let Some(tree) = this.upgrade() else { return Zones::default() };
+                let last = tree.siblings(None).last() == Some(&id);
+                let empty = tree.list.row_at_y(y as i32).is_none();
+                Zones { inside: empty && !last, ..Zones::default() }
+            },
+            move |id, _| {
+                if let Some(tree) = action.upgrade() {
+                    (tree.listener)(CategoryAction::Place(id, None, None));
+                }
+            },
         );
         let this = tree.this.clone();
         tree.list.connect_row_selected(move |_, row| {
@@ -196,6 +222,21 @@ impl Categories {
         );
         let row = gtk::ListBoxRow::builder().child(&content).build();
         if let NoteFilter::Category(id) = filter {
+            dragging::source(&row, &self.dragged, id);
+            let (this, action) = (self.this.clone(), self.this.clone());
+            dragging::target(
+                &row,
+                false,
+                &self.dragged,
+                move |dragged, _| {
+                    this.upgrade().map_or(Zones::default(), |tree| tree.zones(dragged, id))
+                },
+                move |dragged, zone| {
+                    if let Some(tree) = action.upgrade() {
+                        tree.dropped(dragged, zone, id);
+                    }
+                },
+            );
             let this = self.this.clone();
             let weak = row.downgrade();
             on_context_menu(&row, move |at| {
@@ -208,7 +249,52 @@ impl Categories {
         self.list.append(&row);
     }
 
+    fn parent(&self, id: Id) -> Option<Id> {
+        self.categories.borrow().iter().find(|c| c.id == id).and_then(|c| c.parent)
+    }
+
+    fn siblings(&self, parent: Option<Id>) -> Vec<Id> {
+        self.categories.borrow().iter().filter(|c| c.parent == parent).map(|c| c.id).collect()
+    }
+
+    /// Куда относительно строки `id` можно бросить категорию `dragged`.
+    fn zones(&self, dragged: Id, id: Id) -> Zones {
+        let fits = |parent| check_place(&self.categories.borrow(), dragged, parent).is_ok();
+        let beside = dragged != id && fits(self.parent(id));
+        // Под строкой с раскрытыми вложенными идут они, а не следующий сосед.
+        let open = !self.siblings(Some(id)).is_empty() && !self.collapsed.borrow().contains(&id);
+        Zones {
+            before: beside,
+            inside: self.parent(dragged) != Some(id) && fits(Some(id)),
+            after: beside && !open,
+        }
+    }
+
+    fn dropped(&self, dragged: Id, zone: Zone, id: Id) {
+        let (parent, place) = if zone == Zone::Inside {
+            (Some(id), None)
+        } else {
+            let parent = self.parent(id);
+            let others = self.siblings(parent).into_iter().filter(|other| *other != dragged);
+            let place = others.clone().position(|other| other == id);
+            (parent, place.map(|place| place + (zone == Zone::After) as usize))
+        };
+        (self.listener)(CategoryAction::Place(dragged, parent, place));
+    }
+
     fn menu(&self, id: Id, depth: usize) -> Vec<MenuItem> {
+        let parent = self.parent(id);
+        let siblings = self.siblings(parent);
+        let place = siblings.iter().position(|other| *other == id).unwrap_or(0);
+        let shift = |label, enabled, place: Option<usize>| -> MenuItem {
+            let this = self.this.clone();
+            let run = move || {
+                if let Some(tree) = this.upgrade() {
+                    (tree.listener)(CategoryAction::Place(id, parent, place));
+                }
+            };
+            (label, enabled, Box::new(run))
+        };
         let item = |label, enabled, action: fn(Id) -> CategoryAction| -> MenuItem {
             let this = self.this.clone();
             (
@@ -228,6 +314,9 @@ impl Categories {
                 |id| CategoryAction::New(Some(id)),
             ),
             item(tr!("Rename…", "Переименовать…"), true, CategoryAction::Rename),
+            item(tr!("Move…", "Переместить…"), true, CategoryAction::Move),
+            shift(tr!("Move Up", "Выше"), place > 0, place.checked_sub(1)),
+            shift(tr!("Move Down", "Ниже"), place + 1 < siblings.len(), Some(place + 1)),
             item(tr!("Delete…", "Удалить…"), true, CategoryAction::Delete),
         ]
     }

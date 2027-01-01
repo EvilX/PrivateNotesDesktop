@@ -25,6 +25,12 @@ pub fn run() -> glib::ExitCode {
              .note-toolbar { padding: 4px 8px; }
              .note-toolbar button { min-width: 30px; min-height: 30px; padding: 2px 4px; }
              .note-toolbar separator { margin: 6px 3px; }
+             .drop-left { box-shadow: inset 3px 0 @accent_bg_color; border-radius: 0; }
+             .drop-right { box-shadow: inset -3px 0 @accent_bg_color; border-radius: 0; }
+             .drop-above > box { box-shadow: 0 -3px @accent_bg_color; }
+             .drop-below > box { box-shadow: 0 3px @accent_bg_color; }
+             .drop-above:drop(active), .drop-below:drop(active) { box-shadow: none; }
+             .drop-inside { box-shadow: inset 0 0 0 2px @accent_bg_color; }
              .tree-arrow { min-width: 20px; min-height: 20px; padding: 0; }",
         );
         gtk::style_context_add_provider_for_display(

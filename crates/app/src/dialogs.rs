@@ -3,7 +3,7 @@
 use crate::tr;
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
-use private_notes_core::store::{Category, Id};
+use private_notes_core::store::{Category, Id, check_place};
 
 fn dialog(heading: &str, body: Option<&str>, ok: &str) -> adw::AlertDialog {
     let dialog = adw::AlertDialog::new(Some(heading), body);
@@ -81,10 +81,44 @@ pub fn choose_category(
 ) {
     let mut options = vec![(None, tr!("No Category", "Без категории").to_owned())];
     options.extend(category_paths(categories).into_iter().map(|(id, path)| (Some(id), path)));
+    choose_place(parent, tr!("Move Note", "Переместить заметку"), options, current, action);
+}
+
+/// Куда можно вложить категорию `id`.
+pub fn choose_parent(
+    parent: &impl IsA<gtk::Widget>,
+    categories: &[Category],
+    id: Id,
+    action: impl Fn(Option<Id>) + 'static,
+) {
+    let mut options = vec![(None, tr!("Top Level", "Верхний уровень").to_owned())];
+    let paths = category_paths(categories).into_iter();
+    options.extend(
+        paths
+            .filter(|(target, _)| check_place(categories, id, Some(*target)).is_ok())
+            .map(|(target, path)| (Some(target), path)),
+    );
+    let current = categories.iter().find(|c| c.id == id).and_then(|c| c.parent);
+    let heading = tr!("Move Category", "Переместить категорию");
+    choose_place(parent, heading, options, current, move |target| {
+        // Тот же родитель — место среди соседей не меняется.
+        if target != current {
+            action(target);
+        }
+    });
+}
+
+fn choose_place(
+    parent: &impl IsA<gtk::Widget>,
+    heading: &str,
+    options: Vec<(Option<Id>, String)>,
+    current: Option<Id>,
+    action: impl Fn(Option<Id>) + 'static,
+) {
     let names: Vec<&str> = options.iter().map(|(_, name)| name.as_str()).collect();
     let list = gtk::DropDown::from_strings(&names);
     list.set_selected(options.iter().position(|(id, _)| *id == current).unwrap_or(0) as u32);
-    let dialog = dialog(tr!("Move Note", "Переместить заметку"), None, tr!("Move", "Переместить"));
+    let dialog = dialog(heading, None, tr!("Move", "Переместить"));
     dialog.set_extra_child(Some(&list));
     dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
     on_ok(&dialog, move || action(options[list.selected() as usize].0));

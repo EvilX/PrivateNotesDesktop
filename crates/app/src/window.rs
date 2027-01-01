@@ -1,7 +1,7 @@
 //! Главное окно: вкладки проектов, три колонки, строка состояния.
 
 use crate::categories::{Categories, CategoryAction};
-use crate::dialogs::{ask_name, choose_category, confirm, popup_menu};
+use crate::dialogs::{ask_name, choose_category, choose_parent, confirm, popup_menu};
 use crate::editor::{Editor, EditorEvent};
 use crate::i18n::lang;
 use crate::login::{self, Account};
@@ -108,6 +108,7 @@ impl Window {
                     let Some(window) = on_tab.upgrade() else { return };
                     match action {
                         TabAction::Select(id) => window.select_project(id),
+                        TabAction::Place(id, place) => window.place_project(id, place),
                         TabAction::Menu(id, tab, at) => window.project_menu(&tab, at, id),
                     }
                 }),
@@ -544,14 +545,36 @@ impl Window {
                 }
             })
         };
+        let place = self.projects.borrow().iter().position(|p| p.id == id).unwrap_or(0);
         popup_menu(
             tab,
             at,
             vec![
                 (tr!("Rename…", "Переименовать…"), true, run(Self::rename_project)),
+                (tr!("Move Left", "Левее"), place > 0, run(|w, id| w.shift_project(id, -1))),
+                (
+                    tr!("Move Right", "Правее"),
+                    place + 1 < self.projects.borrow().len(),
+                    run(|w, id| w.shift_project(id, 1)),
+                ),
                 (tr!("Delete…", "Удалить…"), true, run(Self::delete_project)),
             ],
         );
+    }
+
+    fn place_project(&self, id: Id, place: usize) {
+        self.check(self.store.place_project(id, place));
+        if self.project.get() == Some(id) {
+            self.tabs.reveal_later();
+        }
+        self.local_change();
+    }
+
+    fn shift_project(&self, id: Id, by: isize) {
+        let old = self.projects.borrow().iter().position(|p| p.id == id);
+        if let Some(place) = old.and_then(|old| old.checked_add_signed(by)) {
+            self.place_project(id, place);
+        }
     }
 
     /// Действие диалога, которому достаётся живое окно.
@@ -622,6 +645,21 @@ impl Window {
                     }
                 });
                 ask_name(&self.window, tr!("New Category", "Новая категория"), "", create);
+            }
+            CategoryAction::Place(id, parent, place) => {
+                if let (Some(_), Some(parent)) =
+                    (self.check(self.store.place_category(id, parent, place)), parent)
+                {
+                    self.categories.expand(parent);
+                }
+                self.local_change();
+            }
+            CategoryAction::Move(id) => {
+                let Some(categories) = self.check(self.store.categories(project)) else { return };
+                let place = self.later(move |w, parent: &Option<Id>| {
+                    w.category_action(CategoryAction::Place(id, *parent, None));
+                });
+                choose_parent(&self.window, &categories, id, move |parent| place(&parent));
             }
             CategoryAction::Rename(id) => {
                 let categories = self.store.categories(project).unwrap_or_default();

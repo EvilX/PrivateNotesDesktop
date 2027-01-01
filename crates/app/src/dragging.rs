@@ -1,0 +1,146 @@
+//! Перетаскивание вкладок и категорий.
+
+use gtk::prelude::*;
+use gtk::{gdk, glib, graphene};
+use private_notes_core::store::Id;
+use std::cell::Cell;
+use std::rc::Rc;
+
+/// Куда бросают относительно цели: перед ней, внутрь или после неё.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zone {
+    Before,
+    Inside,
+    After,
+}
+
+impl Zone {
+    /// Край или рамка цели, видимые во время перетаскивания.
+    fn css(self, horizontal: bool) -> &'static str {
+        match (self, horizontal) {
+            (Zone::Before, true) => "drop-left",
+            (Zone::After, true) => "drop-right",
+            (Zone::Before, false) => "drop-above",
+            (Zone::After, false) => "drop-below",
+            (Zone::Inside, _) => "drop-inside",
+        }
+    }
+}
+
+/// Какие части цели подходят тому, что тянут.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Zones {
+    pub before: bool,
+    pub inside: bool,
+    pub after: bool,
+}
+
+impl Zones {
+    /// `part` — место указателя вдоль цели, от 0 до 1.
+    pub fn pick(self, part: f64) -> Option<Zone> {
+        let edge = if self.inside { 0.25 } else { 0.5 };
+        if self.before && part < edge {
+            Some(Zone::Before)
+        } else if self.after && part >= 1.0 - edge {
+            Some(Zone::After)
+        } else {
+            self.inside.then_some(Zone::Inside)
+        }
+    }
+}
+
+/// Что сейчас тянут. У вкладок и у категорий оно своё, поэтому друг в друга они не попадут.
+pub type Dragged = Rc<Cell<Option<Id>>>;
+
+pub fn source(widget: &impl IsA<gtk::Widget>, dragged: &Dragged, id: Id) {
+    // Раньше кнопки: иначе нажатие досталось бы ей. Щелчок без движения остаётся щелчком.
+    let source = gtk::DragSource::builder()
+        .actions(gdk::DragAction::MOVE)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    source.connect_prepare(move |_, _, _| {
+        // Свой тип, чтобы не вставиться в текст заметки.
+        let value = glib::BoxedAnyObject::new(id).to_value();
+        Some(gdk::ContentProvider::for_value(&value))
+    });
+    source.connect_drag_begin({
+        let dragged = dragged.clone();
+        move |source, _| {
+            dragged.set(Some(id));
+            if let Some(widget) = source.widget() {
+                // Ниже и правее указателя, чтобы не закрывать место для броска.
+                source.set_icon(ghost(&widget).as_ref(), -12, -12);
+                // На своём месте бледнеет: видно, что именно переносят.
+                widget.set_opacity(0.4);
+            }
+        }
+    });
+    source.connect_drag_end({
+        let dragged = dragged.clone();
+        move |source, _, _| {
+            dragged.set(None);
+            if let Some(widget) = source.widget() {
+                widget.set_opacity(1.0);
+            }
+        }
+    });
+    widget.add_controller(source);
+}
+
+/// Полупрозрачный снимок, сквозь который видно место для броска.
+fn ghost(widget: &gtk::Widget) -> Option<gdk::Paintable> {
+    let (width, height) = (widget.width() as f64, widget.height() as f64);
+    let snapshot = gtk::Snapshot::new();
+    snapshot.push_opacity(0.6);
+    let shade = if adw::StyleManager::default().is_dark() { 0.2 } else { 1.0 };
+    let area = graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+    snapshot.append_color(&gdk::RGBA::new(shade, shade, shade, 1.0), &area);
+    gtk::WidgetPaintable::new(Some(widget)).current_image().snapshot(&snapshot, width, height);
+    snapshot.pop();
+    snapshot.to_paintable(Some(&graphene::Size::new(width as f32, height as f32)))
+}
+
+/// `zones` получает то, что тянут, и место указателя.
+pub fn target(
+    widget: &impl IsA<gtk::Widget>,
+    horizontal: bool,
+    dragged: &Dragged,
+    zones: impl Fn(Id, f64) -> Zones + 'static,
+    dropped: impl Fn(Id, Zone) + 'static,
+) {
+    let target = gtk::DropTarget::new(glib::BoxedAnyObject::static_type(), gdk::DragAction::MOVE);
+    let dragged = dragged.clone();
+    let locate = Rc::new(move |target: &gtk::DropTarget, x: f64, y: f64| {
+        let (widget, id) = (target.widget()?, dragged.get()?);
+        let (at, size) = if horizontal { (x, widget.width()) } else { (y, widget.height()) };
+        Some((id, zones(id, at).pick(at / size.max(1) as f64)?))
+    });
+    let mark = move |target: &gtk::DropTarget, zone: Option<Zone>| {
+        let Some(widget) = target.widget() else { return };
+        for other in [Zone::Before, Zone::Inside, Zone::After] {
+            if Some(other) == zone {
+                widget.add_css_class(other.css(horizontal));
+            } else {
+                widget.remove_css_class(other.css(horizontal));
+            }
+        }
+    };
+    let hover = {
+        let locate = locate.clone();
+        move |target: &gtk::DropTarget, x: f64, y: f64| {
+            let zone = locate(target, x, y).map(|(_, zone)| zone);
+            mark(target, zone);
+            if zone.is_some() { gdk::DragAction::MOVE } else { gdk::DragAction::empty() }
+        }
+    };
+    target.connect_enter(hover.clone());
+    target.connect_motion(hover);
+    target.connect_leave(move |target| mark(target, None));
+    target.connect_drop(move |target, _, x, y| {
+        mark(target, None);
+        let Some((id, zone)) = locate(target, x, y) else { return false };
+        dropped(id, zone);
+        true
+    });
+    widget.add_controller(target);
+}

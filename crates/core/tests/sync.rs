@@ -538,3 +538,83 @@ fn portal_page_instead_of_image_is_temporary() {
     let file = device.path.join("files").join(image.id.to_string());
     assert_eq!(std::fs::read(file).unwrap(), PNG);
 }
+
+fn category_names(device: &Device) -> Vec<String> {
+    let all = device.store.categories(device.project()).unwrap();
+    let name = |id| all.iter().find(|c| Some(c.id) == id).map_or("", |c| &c.name);
+    all.iter().map(|c| format!("{}/{}", name(c.parent), c.name)).collect()
+}
+
+#[test]
+fn order_is_shared_between_devices() {
+    let remote = FakeRemote::new();
+    for name in ["a", "b", "c"] {
+        remote.add_project(name);
+    }
+    let project = remote.all_projects()[0].id;
+    for name in ["1", "2", "3"] {
+        remote.add_category(project, None, name);
+    }
+    let (here, there) = (Device::new(), Device::new());
+    here.sync(&remote);
+    there.sync(&remote);
+    let projects = |d: &Device| -> Vec<String> {
+        d.store.projects().unwrap().into_iter().map(|p| p.name).collect()
+    };
+    let categories = here.store.categories(here.project()).unwrap();
+    here.store.place_category(categories[2].id, None, Some(0)).unwrap();
+    here.store.place_category(categories[1].id, Some(categories[0].id), None).unwrap();
+    here.sync(&remote);
+    there.sync(&remote);
+    assert_eq!(category_names(&here), category_names(&there));
+    assert_eq!(category_names(&there).len(), 3);
+    assert!(category_names(&there).contains(&"1/2".into()));
+    assert_eq!(there.store.categories(there.project()).unwrap()[0].name, "3");
+
+    let last = here.store.projects().unwrap()[2].id;
+    here.store.place_project(last, 0).unwrap();
+    here.sync(&remote);
+    there.sync(&remote);
+    assert_eq!(projects(&here), ["c", "a", "b"]);
+    assert_eq!(projects(&there), projects(&here));
+}
+
+/// Родителя и вложенную поменяли местами: по отдельности сервер такое не примет.
+#[test]
+fn parent_and_child_swap() {
+    let remote = FakeRemote::new();
+    let project = remote.add_project("p");
+    let a = remote.add_category(project, None, "a");
+    remote.add_category(project, Some(a), "b");
+    let device = Device::new();
+    device.sync(&remote);
+    let all = device.store.categories(device.project()).unwrap();
+    let id = |name: &str| all.iter().find(|c| c.name == name).unwrap().id;
+    device.store.place_category(id("b"), None, None).unwrap();
+    device.store.place_category(id("a"), Some(id("b")), None).unwrap();
+    device.sync(&remote);
+    assert_eq!(device.store.pending().unwrap().count, 0);
+    let on_server = remote.categories(project).unwrap();
+    assert_eq!(on_server[0].name, "b");
+    assert_eq!(on_server[1].parent, Some(on_server[0].id));
+}
+
+/// Здесь «a» положили в «b», а на другом устройстве «b» в «a».
+#[test]
+fn opposite_moves_keep_both_categories() {
+    let remote = FakeRemote::new();
+    let project = remote.add_project("p");
+    let a = remote.add_category(project, None, "a");
+    let b = remote.add_category(project, None, "b");
+    let device = Device::new();
+    device.sync(&remote);
+    let all = device.store.categories(device.project()).unwrap();
+    device.store.place_category(all[0].id, Some(all[1].id), None).unwrap();
+    remote.place_category(b, Some(a), 10);
+    device.sync(&remote);
+    device.sync(&remote);
+    let mut names = category_names(&device);
+    names.sort();
+    assert_eq!(names, ["/a", "a/b"]);
+    assert_eq!(device.store.pending().unwrap().count, 0);
+}

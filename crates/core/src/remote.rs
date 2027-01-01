@@ -13,6 +13,9 @@ pub struct RProject {
     pub color: String,
     pub icon: String,
     pub description: String,
+    /// Нет у серверов, которые ещё не умеют хранить порядок.
+    #[serde(default)]
+    pub sort: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -23,6 +26,8 @@ pub struct RCategory {
     pub name: String,
     pub color: String,
     pub icon: String,
+    #[serde(default)]
+    pub sort: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

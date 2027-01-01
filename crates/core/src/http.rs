@@ -431,11 +431,21 @@ impl HttpRemote {
 }
 
 fn project_json(p: &Project) -> Value {
-    json!({"name": p.name, "color": p.color, "icon": p.icon, "description": p.description})
+    let fields =
+        json!({"name": p.name, "color": p.color, "icon": p.icon, "description": p.description});
+    with_sort(fields, p.sort)
+}
+
+/// Без `sort` сервер сам ставит новый объект последним.
+fn with_sort(mut fields: Value, sort: Option<i64>) -> Value {
+    if let Some(sort) = sort {
+        fields["sort"] = sort.into();
+    }
+    fields
 }
 
 fn category_json(parent: Option<ServerId>, c: &Category) -> Value {
-    json!({"parent": parent, "name": c.name, "color": c.color, "icon": c.icon})
+    with_sort(json!({"parent": parent, "name": c.name, "color": c.color, "icon": c.icon}), c.sort)
 }
 
 fn note_json(f: &NoteFields) -> Value {

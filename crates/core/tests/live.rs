@@ -117,6 +117,36 @@ fn two_devices_agree() {
     let file = b.store.attachment(id.parse().unwrap()).unwrap().expect("картинка скачана");
     assert_eq!(file.filename, "точка.png");
 
+    // Порядок проектов, перенос и порядок категорий.
+    let second = a.store.create_project("Работа").unwrap();
+    let garden = a.store.create_category(project, None, "Сад").unwrap();
+    a.sync();
+    a.store.place_project(second, 0).unwrap();
+    a.store.place_category(garden, None, Some(0)).unwrap();
+    a.store.place_category(devices, Some(garden), None).unwrap();
+    a.sync();
+    b.sync();
+    let order = |d: &Device| {
+        let projects = d.store.projects().unwrap();
+        let home = projects.iter().find(|p| p.name == "Дом").unwrap().id;
+        let categories = d.store.categories(home).unwrap();
+        let parent = |id| categories.iter().find(|c| Some(c.id) == id).map(|c| c.name.clone());
+        (
+            projects.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            categories.iter().map(|c| (parent(c.parent), c.name.clone())).collect::<Vec<_>>(),
+        )
+    };
+    assert_eq!(order(&a), order(&b));
+    assert_eq!(order(&b).0, ["Работа", "Дом"]);
+    let top: Vec<_> = order(&b).1.into_iter().filter(|c| c.0.is_none()).map(|c| c.1).collect();
+    assert_eq!(top, ["Сад", "Кухня"]);
+    assert!(order(&b).1.contains(&(Some("Сад".into()), "Техника".into())));
+    a.store.place_category(devices, Some(kitchen), None).unwrap();
+    a.store.delete_category(garden).unwrap();
+    a.store.delete_project(second).unwrap();
+    a.sync();
+    b.sync();
+
     // Правка и перенос.
     let on_b = b.find("Плита");
     b.store.save_note(on_b, "Плита", "новый текст\n").unwrap();

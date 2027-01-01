@@ -1,6 +1,7 @@
 pub mod app;
 pub mod categories;
 pub mod dialogs;
+pub mod dragging;
 pub mod editor;
 pub mod i18n;
 pub mod login;

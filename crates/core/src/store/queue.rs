@@ -1,6 +1,6 @@
 //! Очередь отправки и применение данных сервера.
 
-use super::{Error, Id, Result, Store, category, image_type, project};
+use super::{Error, Id, Result, SUBTREE, Store, category, image_type, project};
 use crate::markdown::replace_target;
 use crate::remote::*;
 use crate::store::{Category, Project};
@@ -19,7 +19,7 @@ pub(crate) enum Table {
 }
 
 impl Table {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Table::Project => "project",
             Table::Category => "category",
@@ -621,19 +621,20 @@ impl Store {
     /// Возвращает `true`, если что-то изменилось.
     pub(crate) fn apply_project(&self, p: &RProject) -> Result<bool> {
         let tx = self.write()?;
-        let values = params![p.id, p.name, p.color, p.icon, p.description];
+        let values = params![p.id, p.name, p.color, p.icon, p.description, p.sort];
         let changed = if local_id(&tx, Table::Project, p.id)?.is_none() {
             let id = Id::new_v4();
             tx.execute(
-                "INSERT INTO project (id, server_id, name, color, icon, description)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                params![id, p.id, p.name, p.color, p.icon, p.description],
+                "INSERT INTO project (id, server_id, name, color, icon, description, sort)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![id, p.id, p.name, p.color, p.icon, p.description, p.sort],
             )?
         } else {
             tx.execute(
-                "UPDATE project SET name = ?2, color = ?3, icon = ?4, description = ?5
+                "UPDATE project SET name = ?2, color = ?3, icon = ?4, description = ?5,
+                   sort = ?6
                  WHERE server_id = ?1 AND NOT dirty
-                   AND (name, color, icon, description) IS NOT (?2, ?3, ?4, ?5)",
+                   AND (name, color, icon, description, sort) IS NOT (?2, ?3, ?4, ?5, ?6)",
                 values,
             )?
         };
@@ -654,19 +655,25 @@ impl Store {
         let mut changed = 0;
         if local_id(&tx, Table::Category, c.id)?.is_none() {
             changed += tx.execute(
-                "INSERT INTO category (id, server_id, project, parent, name, color, icon)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![Id::new_v4(), c.id, project, parent, c.name, c.color, c.icon],
+                "INSERT INTO category (id, server_id, project, parent, name, color, icon, sort)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![Id::new_v4(), c.id, project, parent, c.name, c.color, c.icon, c.sort],
             )?;
         } else {
+            // Здесь могли переставить категории навстречу: в себя вложить нельзя, место
+            // решит следующая отправка.
             changed += tx.execute(
-                "UPDATE category SET parent = ?2 WHERE server_id = ?1 AND parent IS NOT ?2",
-                params![c.id, parent],
+                &format!(
+                    "{SUBTREE} UPDATE category SET parent = ?2 WHERE id = ?1 AND NOT dirty
+                     AND parent IS NOT ?2 AND (?2 IS NULL OR ?2 NOT IN (SELECT id FROM tree))"
+                ),
+                params![local_id(&tx, Table::Category, c.id)?, parent],
             )?;
             changed += tx.execute(
-                "UPDATE category SET name = ?2, color = ?3, icon = ?4
-                 WHERE server_id = ?1 AND NOT dirty AND (name, color, icon) IS NOT (?2, ?3, ?4)",
-                params![c.id, c.name, c.color, c.icon],
+                "UPDATE category SET name = ?2, color = ?3, icon = ?4, sort = ?5
+                 WHERE server_id = ?1 AND NOT dirty
+                   AND (name, color, icon, sort) IS NOT (?2, ?3, ?4, ?5)",
+                params![c.id, c.name, c.color, c.icon, c.sort],
             )?;
         }
         tx.commit()?;
