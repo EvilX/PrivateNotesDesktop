@@ -1,6 +1,10 @@
 //! Локальная база. Интерфейс читает и пишет только её; отправкой на сервер
 //! занимается `sync` через методы из `store/queue.rs`.
 
+mod queue;
+
+pub(crate) use queue::Table;
+
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use std::fs;
 use std::io::Write;
@@ -67,7 +71,9 @@ CREATE TABLE attachment (
     server_id BLOB UNIQUE,
     note BLOB NOT NULL REFERENCES note(id) ON DELETE CASCADE,
     filename TEXT NOT NULL,
-    content_type TEXT NOT NULL
+    content_type TEXT NOT NULL,
+    -- 0: файл ещё не загружен с сервера, 1: есть, 2: загрузить нельзя.
+    state INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX attachment_note ON attachment(note);
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -448,6 +454,76 @@ impl Store {
             )?;
         }
         Ok(tx.commit()?)
+    }
+
+    /// Сохраняет правку заметки, открытой с содержимым `opened`. Если с тех пор её
+    /// изменила синхронизация, правка уходит в копию. Возвращает id, куда она попала.
+    pub fn save_edited(
+        &self,
+        id: Id,
+        opened: (&str, &str),
+        edited: (&str, &str),
+        conflict_suffix: &str,
+    ) -> Result<Id> {
+        let tx = self.write()?;
+        let (title, text): (String, String) = tx
+            .query_row(
+                "SELECT title, text FROM note WHERE id = ? AND NOT deleted",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or(Error::NotFound)?;
+        // Адреса картинок могла заменить отправка, это не чужая правка.
+        let opened = (opened.0, queue::resolve_images(&tx, id, opened.1)?);
+        let edited = (edited.0, queue::resolve_images(&tx, id, edited.1)?);
+        let current = (title.as_str(), text);
+        let mut saved = id;
+        if edited != opened && edited != current {
+            if current == opened {
+                tx.execute(
+                    "UPDATE note SET title = ?2, text = ?3,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ'),
+                     dirty = 1, rev = rev + 1, error = NULL WHERE id = ?1",
+                    params![id, edited.0, edited.1],
+                )?;
+            } else {
+                saved = self.copy_note(&tx, id, edited.0, &edited.1, conflict_suffix)?;
+            }
+        }
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    /// Новая заметка с текстом той, которую удалили, пока её редактировали.
+    pub fn restore_note(
+        &self,
+        project: Id,
+        category: Option<Id>,
+        title: &str,
+        text: &str,
+    ) -> Result<Id> {
+        let exists = |table: &str, id: Id| -> rusqlite::Result<bool> {
+            self.conn.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE id = ? AND NOT deleted)"),
+                [id],
+                |r| r.get(0),
+            )
+        };
+        let project = match exists("project", project)? {
+            true => project,
+            false => match self.projects()?.first() {
+                Some(project) => project.id,
+                None => self.create_project("…")?,
+            },
+        };
+        let category = match category {
+            Some(id) if exists("category", id)? => Some(id),
+            _ => None,
+        };
+        let id = self.create_note(project, category)?;
+        self.save_note(id, title, text)?;
+        Ok(id)
     }
 
     pub fn move_note(&self, id: Id, category: Option<Id>) -> Result<()> {

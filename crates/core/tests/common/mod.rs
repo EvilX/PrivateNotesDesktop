@@ -186,6 +186,10 @@ impl FakeRemote {
         self.0.lock().unwrap().notes.retain(|n| n.info.id != id);
     }
 
+    pub fn restore(&self, note: RNote) {
+        self.0.lock().unwrap().notes.push(note);
+    }
+
     pub fn remove_project(&self, id: ServerId) {
         let mut state = self.0.lock().unwrap();
         state.projects.retain(|p| p.id != id);
