@@ -29,7 +29,7 @@ jobs:
           dnf install -y --setopt=install_weak_deps=False \
             git gcc cargo rust clippy \
             gtk4-devel libadwaita-devel glib2-devel \
-            xorg-x11-server-Xvfb xorg-x11-xauth mesa-dri-drivers \
+            xorg-x11-server-Xvfb xorg-x11-xauth mesa-dri-drivers libglvnd-gles \
             adwaita-icon-theme google-noto-sans-fonts
 
       - uses: actions/checkout@v7
