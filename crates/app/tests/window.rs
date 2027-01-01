@@ -22,7 +22,7 @@ fn wait(limit: Duration, done: impl Fn() -> bool) -> bool {
 }
 
 struct Fixture {
-    _silent: std::net::TcpListener,
+    silent: Option<std::net::TcpListener>,
     application: adw::Application,
     store: Rc<Store>,
     window: Rc<Window>,
@@ -60,13 +60,13 @@ fn start(name: &str, fill: impl Fn(&Store)) -> Fixture {
     let tokens = Tokens { access: "a".into(), refresh: "r".into() };
     let window = Window::show(&application, store.clone(), account, Some(tokens));
     wait(Duration::from_millis(500), || false);
-    Fixture { _silent: silent, application, store, window }
+    Fixture { silent: Some(silent), application, store, window }
 }
 
 /// Выход подтверждён, сервер молчит, окно закрыли: данные всё равно стираются.
 #[gtk::test]
 fn logout_finishes_after_the_window_is_closed() {
-    let Fixture { application, store, window, _silent, .. } = start("Logout", |store| {
+    let Fixture { application, store, window, silent: _silent, .. } = start("Logout", |store| {
         store.create_project("Дом").unwrap();
     });
     window.logout();
@@ -131,11 +131,14 @@ fn find<T: IsA<gtk::Widget>>(widget: &gtk::Widget) -> Option<T> {
 #[gtk::test]
 fn language_is_chosen_in_settings() {
     use private_notes::i18n;
-    let f = start("Language", |store| {
+    let mut f = start("Language", |store| {
         let project = store.create_project("Дом").unwrap();
         let note = store.create_note(project, None).unwrap();
         store.save_note(note, "a", "x\n").unwrap();
     });
+    // Сервер недоступен: поток останавливается сразу, диалог ещё не успевает исчезнуть.
+    f.silent.take();
+    wait(Duration::from_millis(300), || false);
     let shown = |text: &str| {
         let mut all = Vec::new();
         f.application.windows().iter().for_each(|w| labels(w.upcast_ref(), &mut all));
@@ -160,4 +163,42 @@ fn language_is_chosen_in_settings() {
     assert_eq!(i18n::lang(), "ru");
     i18n::set(0).unwrap();
     f.application.windows()[0].close();
+}
+
+/// Заметка не записывается, человек согласился закрыть окно без неё.
+#[gtk::test]
+fn window_can_be_closed_without_saving() {
+    let mut f = start("GiveUp", |store| {
+        let project = store.create_project("Дом").unwrap();
+        store.create_note(project, None).unwrap();
+    });
+    f.silent.take();
+    let db = rusqlite::Connection::open(app::data_dir().join("notes.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE UPDATE ON note BEGIN SELECT raise(ABORT, 'диск полон'); END",
+    )
+    .unwrap();
+    f.window.editor().rich().buffer().insert_at_cursor("y");
+    let window = f.application.windows()[0].clone().downcast::<adw::ApplicationWindow>().unwrap();
+    window.close();
+    wait(Duration::from_millis(400), || false);
+    let dialog = window.visible_dialog().expect("вопрос о закрытии");
+    fn press(widget: &gtk::Widget, text: &str) {
+        if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+            let mut all = Vec::new();
+            labels(widget, &mut all);
+            if all.iter().any(|label| label == text) {
+                button.emit_clicked();
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            press(&widget, text);
+            child = widget.next_sibling();
+        }
+    }
+    press(dialog.upcast_ref(), "Close Without Saving");
+    let gone = wait(Duration::from_secs(3), || f.application.windows().is_empty());
+    db.execute_batch("DROP TRIGGER full").unwrap();
+    assert!(gone, "окно осталось");
 }
