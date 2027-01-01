@@ -1,0 +1,65 @@
+# Сборка Rust без отладочных данных: пакет debuginfo был бы пустым.
+%global debug_package %{nil}
+%global app_id io.github.evilx.PrivateNotes
+
+Name:           private-notes
+Version:        0.1.0
+Release:        1%{?dist}
+Summary:        Notes on your own server, available offline
+# Лицензия проекта ещё не выбрана.
+License:        LicenseRef-All-Rights-Reserved
+URL:            https://github.com/EvilX/PrivateNotesDesktop
+Source0:        %{name}-%{version}.tar.gz
+# Зависимости Cargo (cargo vendor), чтобы собирать без сети.
+Source1:        %{name}-%{version}-vendor.tar.xz
+
+BuildRequires:  cargo
+BuildRequires:  rust >= 1.95
+BuildRequires:  gcc
+BuildRequires:  glib2-devel
+BuildRequires:  pkgconfig(gtk4) >= 4.14
+BuildRequires:  pkgconfig(libadwaita-1) >= 1.5
+BuildRequires:  desktop-file-utils
+BuildRequires:  appstream
+Requires:       hicolor-icon-theme
+Requires:       adwaita-icon-theme
+# Хранилище ключей: без него вход придётся повторять при каждом запуске.
+Recommends:     gnome-keyring
+
+%description
+A native GNOME client for a self-hosted private-notes-server. Notes are kept on
+this computer, can be read and edited offline, and are synchronized when the
+server is reachable.
+
+%prep
+%autosetup -n %{name}-%{version} -a 1
+cat >> .cargo/config.toml <<'CFG'
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+CFG
+
+%build
+cargo build --release --offline --locked -p private-notes
+
+%install
+packaging/install-files.sh %{buildroot}
+
+%check
+# Тестам окна нужен дисплей, их запускает CI.
+cargo test --release --offline --locked -p private-notes-core
+
+%files
+%doc README.md
+%{_bindir}/private-notes
+%{_datadir}/applications/%{app_id}.desktop
+%{_metainfodir}/%{app_id}.metainfo.xml
+%{_datadir}/icons/hicolor/scalable/apps/%{app_id}.svg
+%{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
+
+%changelog
+* Fri Jan 01 2027 EvilX <EvilX@users.noreply.github.com> - 0.1.0-1
+- First release

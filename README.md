@@ -22,6 +22,15 @@ sudo dnf install cargo gcc gtk4-devel libadwaita-devel
 ./scripts/install.sh --remove   # удалить, заметки останутся
 ```
 
+Пакеты собираются на той системе, для которой нужны:
+
+```sh
+./packaging/build-rpm.sh   # RPM в target/rpmbuild/RPMS
+./packaging/build-deb.sh   # deb в target/deb
+```
+
+Для RPM нужны ещё `rpm-build desktop-file-utils appstream`, для deb — `build-essential pkg-config dpkg-dev libglib2.0-dev-bin desktop-file-utils appstream`.
+
 Запуск без установки: `cargo run --release -p private-notes`.
 
 Интерфейс на английском. Русский включается в меню ≡ → Settings → Language, в окне входа — кнопкой с шестерёнкой.
@@ -42,5 +51,9 @@ xvfb-run -a cargo test -p private-notes
 ```
 
 `crates/core` — база, синхронизация и Markdown, без GTK. `crates/app` — интерфейс.
+
+### Выпуск
+
+Новая версия пишется в `Cargo.toml`, `packaging/private-notes.spec` (вместе с `%changelog`) и `data/io.github.evilx.PrivateNotes.metainfo.xml`. Метка `v*` собирает пакеты для Fedora 45 и Ubuntu 26.04, прикладывает их к выпуску GitHub и обновляет репозитории dnf и apt в ветке `gh-pages`. Для подписи нужен секрет `GPG_PRIVATE_KEY` — закрытый ключ без пароля.
 
 В `.cargo/config.toml` указан системный `/usr/bin/pkg-config`, потому что версия из Homebrew не находит GTK. Если у вас он в другом месте, задайте переменную `PKG_CONFIG`.
