@@ -1,0 +1,7 @@
+[private-notes]
+name=Private Notes
+baseurl=https://evilx.github.io/PrivateNotesDesktop/rpm/fedora/$releasever/$basearch/
+enabled=1
+repo_gpgcheck=1
+gpgcheck=1
+gpgkey=https://evilx.github.io/PrivateNotesDesktop/key.asc

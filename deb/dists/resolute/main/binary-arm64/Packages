@@ -1,0 +1,63 @@
+Package: private-notes
+Architecture: arm64
+Version: 1.1.0-1~ubuntu26.04
+Priority: optional
+Section: gnome
+Maintainer: Leonid Nasedkin <leonidnasedkin@gmail.com>
+Installed-Size: 11704
+Depends: libadwaita-1-0 (>= 1.5~beta), libc6 (>= 2.39), libcairo2 (>= 1.2.4), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.22.0), libglib2.0-0t64 (>= 2.56.0), libgraphene-1.0-0 (>= 1.5.4), libgtk-4-1 (>= 4.12.0), libpango-1.0-0 (>= 1.14.0), libx11-6, hicolor-icon-theme, adwaita-icon-theme
+Recommends: gnome-keyring
+Filename: pool/resolute/private-notes_1.1.0-1~ubuntu26.04_arm64.deb
+Size: 4350496
+MD5sum: 7e517865fa6fa0440c77f188f05a537e
+SHA1: 08bdd3658fec81e25314589103dff2fbbcb39783
+SHA256: 2aeaa14731ae629edf02f7f13907fb6845f8875c5faa29d962061b623973f127
+SHA512: 3898b98dfcd5975867cc8aad6a0ea86e75ecfc3e631b5b26193a2b99adde916d8023433d81511c1654f3fd5b4a5ab743ef9487fc61019e0af1400f048141835d
+Homepage: https://github.com/EvilX/PrivateNotesDesktop
+Description: Notes on your own server, available offline
+ A native GNOME client for a self-hosted private-notes-server. Notes are kept on
+ this computer, can be read and edited offline, and are synchronized when the
+ server is reachable.
+
+Package: private-notes
+Architecture: arm64
+Version: 1.2.0-1~ubuntu26.04
+Priority: optional
+Section: gnome
+Maintainer: Leonid Nasedkin <leonidnasedkin@gmail.com>
+Installed-Size: 11768
+Depends: libadwaita-1-0 (>= 1.5~beta), libc6 (>= 2.39), libcairo2 (>= 1.2.4), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.22.0), libglib2.0-0t64 (>= 2.56.0), libgraphene-1.0-0 (>= 1.5.4), libgtk-4-1 (>= 4.12.0), libpango-1.0-0 (>= 1.14.0), libx11-6, hicolor-icon-theme, adwaita-icon-theme
+Recommends: gnome-keyring
+Filename: pool/resolute/private-notes_1.2.0-1~ubuntu26.04_arm64.deb
+Size: 4354182
+MD5sum: c34b1a85324b567fba62e4a06ccc8956
+SHA1: 8abd00347de60fc00a33db8b9100d495f465273b
+SHA256: d4f1037822ae0bd2a253d613683073494316e4db6feba635ebde5f9debf1400b
+SHA512: 8ec00816e0823979958f5002b019bc078fe352acfbbb16c45269facbfac328d7110e72e795fec74ccdaf047192844771c81a6245d77cf353cf5620be0ab0a42c
+Homepage: https://github.com/EvilX/PrivateNotesDesktop
+Description: Notes on your own server, available offline
+ A native GNOME client for a self-hosted private-notes-server. Notes are kept on
+ this computer, can be read and edited offline, and are synchronized when the
+ server is reachable.
+
+Package: private-notes
+Architecture: arm64
+Version: 1.3.0-1~ubuntu26.04
+Priority: optional
+Section: gnome
+Maintainer: Leonid Nasedkin <leonidnasedkin@gmail.com>
+Installed-Size: 11836
+Depends: libadwaita-1-0 (>= 1.5~beta), libc6 (>= 2.39), libcairo2 (>= 1.2.4), libgcc-s1 (>= 4.2), libgdk-pixbuf-2.0-0 (>= 2.22.0), libglib2.0-0t64 (>= 2.56.0), libgraphene-1.0-0 (>= 1.5.4), libgtk-4-1 (>= 4.12.0), libpango-1.0-0 (>= 1.14.0), libx11-6, hicolor-icon-theme, adwaita-icon-theme
+Recommends: gnome-keyring
+Filename: pool/resolute/private-notes_1.3.0-1~ubuntu26.04_arm64.deb
+Size: 4385368
+MD5sum: 802ec61729e1e3aff95bf32fd1ed7659
+SHA1: 73185038eb2020ed09e1f422ab31c8228ecdd339
+SHA256: 26eaa70f66a9462d9b0f9c6b6dacfef937c2cea73186cbffd62fad58985fce31
+SHA512: abcfb6a1a67af6548b1e1b262e31ddfbc99a9c9819bfd9d916eb02613e66373a1ef9b6c9f1bf687bc1d07df416055d3f23be6d144724861dd669363b85c25e08
+Homepage: https://github.com/EvilX/PrivateNotesDesktop
+Description: Notes on your own server, available offline
+ A native GNOME client for a self-hosted private-notes-server. Notes are kept on
+ this computer, can be read and edited offline, and are synchronized when the
+ server is reachable.
+
