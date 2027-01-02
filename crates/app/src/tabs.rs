@@ -12,6 +12,7 @@ use std::rc::{Rc, Weak};
 const MAX_NAME: usize = 32;
 
 pub enum TabAction {
+    Home,
     Select(Id),
     /// Поставить проект на место, считая без него самого.
     Place(Id, usize),
@@ -22,6 +23,8 @@ pub enum TabAction {
 
 pub struct Tabs {
     root: gtk::Box,
+    /// Обзор: всегда первый, не прокручивается и не переставляется.
+    home: gtk::ToggleButton,
     scroll: gtk::ScrolledWindow,
     list: gtk::Box,
     left: gtk::Button,
@@ -81,6 +84,11 @@ impl Tabs {
         };
         let tabs = Rc::new_cyclic(|this: &Weak<Tabs>| Tabs {
             root: gtk::Box::new(gtk::Orientation::Horizontal, 2),
+            home: gtk::ToggleButton::builder()
+                .icon_name("view-grid-symbolic")
+                .tooltip_text(tr!("Overview", "Обзор"))
+                .css_classes(["flat"])
+                .build(),
             scroll,
             list,
             left: arrow("go-previous-symbolic", tr!("Scroll Left", "Прокрутить влево")),
@@ -91,6 +99,14 @@ impl Tabs {
             listener: Box::new(listener),
             this: this.clone(),
         });
+        tabs.home.update_property(&[gtk::accessible::Property::Label(tr!("Overview", "Обзор"))]);
+        let this = tabs.this.clone();
+        tabs.home.connect_toggled(move |home| {
+            if let Some(tabs) = this.upgrade().filter(|_| home.is_active()) {
+                (tabs.listener)(TabAction::Home);
+            }
+        });
+        tabs.root.append(&tabs.home);
         tabs.root.append(&tabs.left);
         tabs.root.append(&tabs.scroll);
         tabs.root.append(&tabs.right);
@@ -162,11 +178,13 @@ impl Tabs {
         }
     }
 
+    /// Без `current` открыт обзор.
     pub fn show(&self, projects: &[Project], current: Option<Id>) {
         while let Some(tab) = self.list.first_child() {
             self.list.remove(&tab);
         }
-        let mut group: Option<gtk::ToggleButton> = None;
+        self.home.set_visible(!projects.is_empty());
+        self.home.set_active(current.is_none());
         for project in projects {
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             if let Ok(color) = gdk::RGBA::parse(&project.color) {
@@ -180,7 +198,7 @@ impl Tabs {
                 .active(current == Some(id))
                 .css_classes(["flat"])
                 .build();
-            tab.set_group(group.as_ref());
+            tab.set_group(Some(&self.home));
             let this = self.this.clone();
             tab.connect_toggled(move |tab| {
                 if let Some(tabs) = this.upgrade().filter(|_| tab.is_active()) {
@@ -228,7 +246,6 @@ impl Tabs {
             if current == Some(id) && self.revealed.replace(current) != current {
                 self.reveal(&tab);
             }
-            group = Some(tab);
         }
     }
 
@@ -286,8 +303,11 @@ impl Tabs {
     fn update_arrows(&self) {
         let a = self.scroll.hadjustment();
         // Место самих стрелок учитывается, иначе они мигали бы на границе.
-        let arrows =
-            if self.left.is_visible() { self.root.width() - self.scroll.width() } else { 0 };
+        let arrows = if self.left.is_visible() {
+            self.left.width() + self.right.width() + 2 * self.root.spacing()
+        } else {
+            0
+        };
         let needed = a.upper() > a.page_size() + arrows as f64 + 0.5;
         for button in [&self.left, &self.right] {
             button.set_visible(needed);

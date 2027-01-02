@@ -840,6 +840,23 @@ impl Store {
         Ok(list.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Недавно изменённые заметки всех проектов. От текста — только начало.
+    pub fn latest(&self, limit: u32) -> Result<Vec<Note>> {
+        let mut query = self.conn.prepare_cached(&format!(
+            "SELECT {NOTE_INFO}, substr(text, 1, 2000) FROM note WHERE NOT deleted
+             ORDER BY updated_at DESC, id LIMIT ?"
+        ))?;
+        let list = query
+            .query_map([limit], |r| Ok(Note { info: note_info(r)?, text: r.get(9)? }))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(list)
+    }
+
+    pub fn note_count(&self) -> Result<u64> {
+        let count = "SELECT count(*) FROM note WHERE NOT deleted";
+        Ok(self.conn.query_row(count, [], |r| r.get::<_, i64>(0))? as u64)
+    }
+
     /// Сколько картинок заметки уже на сервере.
     pub fn sent_images(&self, note: Id) -> Result<usize> {
         let mut query = self.conn.prepare_cached(

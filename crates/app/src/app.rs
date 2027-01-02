@@ -82,8 +82,8 @@ pub fn styles() {
     let css = gtk::CssProvider::new();
     css.load_from_string(
             ".note-text { background: transparent; }
-             .note-title, .note-title:focus-within { background: none; outline: none; box-shadow: none;
-                 padding: 12px 16px 4px; }
+             .note-title { background: transparent; }
+             .note-card { padding: 14px 16px; font-weight: normal; }
              .note-toolbar { padding: 4px 8px; }
              .note-toolbar button { min-width: 30px; min-height: 30px; padding: 2px 4px; }
              .note-toolbar separator { margin: 6px 3px; }

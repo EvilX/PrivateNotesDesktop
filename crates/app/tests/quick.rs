@@ -199,8 +199,7 @@ fn press(widget: &impl IsA<gtk::Widget>, name: &str) {
 }
 
 fn write(quick: &Quick, title: &str, text: &str) {
-    let entries = all::<gtk::Entry>(quick.window());
-    entries[0].set_text(title);
+    quick.editor().title_view().buffer().set_text(title);
     quick.editor().text_view().buffer().insert_at_cursor(text);
 }
 

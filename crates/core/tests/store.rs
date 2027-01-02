@@ -370,3 +370,23 @@ fn category_moves_to_another_project_with_its_contents() {
     let moved = store.categories(away).unwrap().into_iter().find(|c| c.id == outer).unwrap();
     assert_eq!(moved.parent, Some(first));
 }
+
+#[test]
+fn latest_notes_are_from_all_projects() {
+    let (_dir, store) = open();
+    let (a, b) = (store.create_project("a").unwrap(), store.create_project("b").unwrap());
+    let mut ids = Vec::new();
+    for (i, project) in [a, b, a, b].into_iter().enumerate() {
+        let id = store.create_note(project, None).unwrap();
+        store.save_note(id, &i.to_string(), &"я".repeat(3000)).unwrap();
+        ids.push(id);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    // Закрепление на порядок не влияет.
+    store.pin_note(ids[0], true).unwrap();
+    store.delete_note(ids[3]).unwrap();
+    let latest = store.latest(2).unwrap();
+    assert_eq!(latest.iter().map(|n| n.info.id).collect::<Vec<_>>(), [ids[2], ids[1]]);
+    assert_eq!(latest[0].text, "я".repeat(2000));
+    assert_eq!(store.note_count().unwrap(), 3);
+}

@@ -655,7 +655,7 @@ fn image_size_is_changed_and_undone() {
 #[gtk::test]
 fn sizes_are_in_the_menu_of_an_image_only() {
     let (f, target, at) = with_picture("|200");
-    let view = find_view(f.editor.widget()).unwrap();
+    let view = f.editor.text_view().clone();
     f.editor.update_menu();
     assert!(view.extra_menu().is_none());
     f.rich().select_image(&at);
@@ -676,28 +676,13 @@ fn image_fits_the_window() {
     assert_eq!(shown(&f), (800, 400));
     window.set_default_size(500, 600);
     wait(500);
-    let view = find_view(f.editor.widget()).unwrap();
+    let view = f.editor.text_view().clone();
     let room = view.width() - view.left_margin() - view.right_margin();
     assert!(room < 500);
     assert_eq!(shown(&f), (room, (room as f64 / 2.0).round() as i32));
     let line = view.line_yrange(&f.buffer().start_iter()).1;
     assert!((room / 2..room / 2 + 80).contains(&line), "высота строки {line}");
     window.destroy();
-}
-
-/// Поле с оформленным текстом.
-fn find_view(widget: &gtk::Widget) -> Option<gtk::TextView> {
-    if let Some(view) = widget.downcast_ref::<gtk::TextView>() {
-        return Some(view.clone());
-    }
-    let mut child = widget.first_child();
-    while let Some(current) = child {
-        if let Some(view) = find_view(&current) {
-            return Some(view);
-        }
-        child = current.next_sibling();
-    }
-    None
 }
 
 const TABLE: &str = "до\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\nпосле\n";
@@ -884,4 +869,20 @@ fn huge_table_stays_source() {
     f.after("конец");
     f.typed("!");
     assert_eq!(f.saved(), text.replace("конец", "конец!"));
+}
+
+/// Заголовок переносится на экране, но сам остаётся одной строкой.
+#[gtk::test]
+fn title_has_no_line_breaks() {
+    let f = Fixture::new("x\n");
+    let title = f.editor.title_view().buffer();
+    title.insert(&mut title.end_iter(), " на\r\nзиму\n");
+    assert_eq!(f.editor.title(), "t на зиму ");
+    title.insert(&mut title.start_iter(), "б");
+    f.editor.flush();
+    assert_eq!(f.store.note(f.note).unwrap().unwrap().info.title, "бt на зиму ");
+
+    title.insert(&mut title.end_iter(), &"я".repeat(600));
+    assert_eq!(f.editor.title().chars().count(), 500);
+    assert!(f.editor.title().starts_with("бt на"));
 }

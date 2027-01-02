@@ -64,6 +64,8 @@ fn start_with(name: &str, server: &str, fill: impl Fn(&Store)) -> Fixture {
     let account = app::account(&store).unwrap();
     let tokens = Tokens { access: "a".into(), refresh: "r".into() };
     let window = Window::show(&application, store.clone(), account, Some(tokens));
+    // Почти все тесты — о заметках, а открывается обзор.
+    window.leave_home();
     wait(Duration::from_millis(500), || false);
     Fixture { silent: None, application, store, window }
 }
@@ -129,6 +131,18 @@ fn dock_menu_creates_a_note() {
     app::start(&f.application, f.store.clone());
     assert_eq!(count(&f.store), 2);
     f.application.windows()[0].close();
+}
+
+/// Надписи, которые сейчас на экране: у обзора и проекта страницы свои.
+fn visible_labels(widget: &gtk::Widget) -> Vec<String> {
+    let own = widget.downcast_ref::<gtk::Label>().filter(|l| l.is_mapped());
+    let mut all: Vec<String> = own.map(|l| l.label().into()).into_iter().collect();
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        all.extend(visible_labels(&widget));
+        child = widget.next_sibling();
+    }
+    all
 }
 
 fn labels(widget: &gtk::Widget, out: &mut Vec<String>) {
@@ -302,7 +316,7 @@ fn palette_is_chosen_in_settings() {
     f.silent.take();
     palette::load();
     assert_eq!(PALETTES[palette::index()].id, "gnome");
-    let text = find::<gtk::TextView>(f.application.windows()[0].upcast_ref()).unwrap();
+    let text = f.window.editor().text_view().clone();
     let link = || {
         let tags = text.buffer().start_iter().tags();
         tags.iter().find_map(|tag| tag.foreground_rgba()).unwrap()
@@ -338,7 +352,7 @@ fn theme_and_zoom_are_in_the_menu() {
     let window = f.application.windows()[0].clone();
     let pause = || wait(Duration::from_millis(600), || false);
     let button = |tip: &str| by_tip(window.upcast_ref(), tip).unwrap();
-    let text = find::<gtk::TextView>(window.upcast_ref()).unwrap();
+    let text = f.window.editor().text_view().clone();
     let indent = || text.iter_location(&text.buffer().start_iter()).x();
 
     let dark = button("Dark").downcast::<gtk::CheckButton>().unwrap();
@@ -669,7 +683,7 @@ fn wide_image_does_not_push_text_under_attachments() {
     f.window.editor().show_files(true);
     wait(Duration::from_millis(800), || false);
     let split = find::<adw::OverlaySplitView>(window.upcast_ref()).unwrap();
-    let text = find::<gtk::TextView>(window.upcast_ref()).unwrap();
+    let text = f.window.editor().text_view().clone();
     let panel = split.sidebar().unwrap().compute_bounds(&window).unwrap();
     let field = text.compute_bounds(&window).unwrap();
     assert!(field.x() + field.width() <= panel.x() + 1.0, "{field:?} {panel:?}");
@@ -941,9 +955,8 @@ fn projects_remember_what_was_open() {
     settle();
     assert_eq!(f.window.editor().note(), Some(chosen));
     let shown = |text: &str| {
-        let mut all = Vec::new();
-        f.application.windows().iter().for_each(|w| labels(w.upcast_ref(), &mut all));
-        all.iter().any(|label| label == text)
+        let windows = f.application.windows();
+        windows.iter().any(|w| visible_labels(w.upcast_ref()).iter().any(|label| label == text))
     };
     assert!(shown("c") && !shown("лишняя"), "открыта не та категория");
 
@@ -1257,4 +1270,112 @@ fn window_remembers_its_place() {
     assert!(stands((120, 90)), "{:?}", placement::position(&window));
     window.close();
     assert_eq!(f.store.meta("position").unwrap().as_deref(), Some("120 90"));
+}
+
+/// При запуске открыт обзор с последними заметками, оттуда можно попасть в любую.
+#[gtk::test]
+fn overview_is_opened_first() {
+    let f = start("Overview", |store| {
+        let home = store.create_project("Дом").unwrap();
+        let away = store.create_project("Ранчо").unwrap();
+        let kitchen = store.create_category(home, None, "Кухня").unwrap();
+        let shelf = store.create_category(home, Some(kitchen), "Полка").unwrap();
+        for i in 0..11 {
+            let id = store.create_note(away, None).unwrap();
+            store.save_note(id, &format!("r{i}"), "x\n").unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let id = store.create_note(home, Some(shelf)).unwrap();
+        store.save_note(id, "Банки", "# Опись\n\n- **соль**\n- рис\n- мука\n").unwrap();
+        store.set_meta("project", Some(&away.to_string())).unwrap();
+        store.set_meta("storage", Some("3145728 7")).unwrap();
+    });
+    f.application.windows()[0].close();
+    let account = app::account(&f.store).unwrap();
+    let again = Window::show(&f.application, f.store.clone(), account, None);
+    let root: gtk::Widget = f.application.windows()[0].clone().upcast();
+    let settle = || wait(Duration::from_millis(300), || false);
+    settle();
+    let texts = || visible_labels(&root);
+    let shown = texts();
+    let has = |text: &str| shown.iter().any(|t| t == text);
+    assert!(has("a@example.com") && has("12") && has("7") && has("3MB"), "{shown:?}");
+    assert!(has("Дом / Кухня / Полка") && has("Опись\n• соль\n• рис"), "{shown:?}");
+    assert!(has("r10") && has("r2") && !has("r1"), "{shown:?}");
+
+    let tab = by_tip(&root, "Overview").and_downcast::<gtk::ToggleButton>().unwrap();
+    assert!(tab.is_active());
+    let card = by_class(&root, "note-card").and_downcast::<gtk::Button>().unwrap();
+    card.emit_clicked();
+    settle();
+    assert_eq!(again.editor().title(), "Банки");
+    assert!(!tab.is_active() && texts().iter().any(|t| t == "Categories"));
+    let house = by_tip(&root, "Дом").and_downcast::<gtk::ToggleButton>().unwrap();
+    assert!(house.is_active());
+
+    tab.set_active(true);
+    settle();
+    assert!(texts().iter().any(|t| t == "Recent Notes"));
+    // Возврат в проект открывает прежнюю заметку.
+    by_tip(&root, "Дом").and_downcast::<gtk::ToggleButton>().unwrap().set_active(true);
+    settle();
+    assert_eq!(again.editor().title(), "Банки");
+    f.application.windows()[0].close();
+}
+
+fn by_class(widget: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
+    if widget.has_css_class(class) {
+        return Some(widget.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = by_class(&widget, class) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+/// Длинный заголовок виден целиком, в списке заметок — не больше трёх строк.
+#[gtk::test]
+fn long_title_is_wrapped() {
+    let long = "очень длинный заголовок заметки ".repeat(12).trim().to_owned();
+    let f = start("LongTitle", |store| {
+        let project = store.create_project("Дом").unwrap();
+        for title in ["a", &long] {
+            let id = store.create_note(project, None).unwrap();
+            // Длинный текст не должен отнимать место у заголовка.
+            store.save_note(id, title, &"x\n\n".repeat(200)).unwrap();
+        }
+    });
+    let window: gtk::Widget = f.application.windows()[0].clone().upcast();
+    fn labels(widget: &gtk::Widget, text: &str, out: &mut Vec<gtk::Label>) {
+        out.extend(widget.downcast_ref::<gtk::Label>().filter(|l| l.label() == text).cloned());
+        let mut child = widget.first_child();
+        while let Some(widget) = child {
+            labels(&widget, text, out);
+            child = widget.next_sibling();
+        }
+    }
+    let card = |text: &str| {
+        let mut found = Vec::new();
+        labels(&window, text, &mut found);
+        found.into_iter().find(|l| l.is_mapped()).unwrap()
+    };
+    let (short, tall) = (card("a").height(), card(&long));
+    assert_eq!(tall.layout().line_count(), 3);
+    assert!(tall.layout().is_ellipsized() && tall.height() > short * 2);
+
+    let project = f.store.projects().unwrap()[0].id;
+    let notes = f.store.notes(project, NoteFilter::All).unwrap();
+    let height = |title: &str| {
+        let id = notes.iter().find(|n| n.title == title).unwrap().id;
+        f.window.editor().open(Some(id));
+        wait(Duration::from_millis(400), || false);
+        f.window.editor().title_view().height()
+    };
+    let one = height("a");
+    assert!(height(&long) > one * 2);
+    assert_eq!(height("a"), one);
 }

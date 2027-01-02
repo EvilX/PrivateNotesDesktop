@@ -7,6 +7,7 @@ use crate::dialogs::{
 };
 use crate::editor::{Editor, EditorEvent};
 use crate::files::{FileEvent, Files};
+use crate::home::Home;
 use crate::hotkeys::{self, Hotkey};
 use crate::i18n::lang;
 use crate::login::{self, Account};
@@ -50,6 +51,9 @@ pub struct Window {
     /// Для запросов мимо базы. Сессия общая с `worker`.
     remote: RefCell<Option<HttpRemote>>,
     tabs: Rc<Tabs>,
+    home: Rc<Home>,
+    /// Открыт обзор, а не проект.
+    at_home: Cell<bool>,
     content: gtk::Stack,
     banner: adw::Banner,
     toasts: adw::ToastOverlay,
@@ -156,6 +160,7 @@ impl Window {
     ) -> Rc<Self> {
         let window = Rc::new_cyclic(|this: &Weak<Window>| {
             let on_tab = this.clone();
+            let on_card = this.clone();
             let on_category = this.clone();
             let on_note = this.clone();
             let on_file = this.clone();
@@ -179,12 +184,13 @@ impl Window {
                     .build(),
                 app: app.clone(),
                 keyring: Arc::new(Keyring::new(&account.server, &account.email)),
-                account,
+                account: account.clone(),
                 worker: RefCell::new(None),
                 remote: RefCell::new(None),
                 tabs: Tabs::new(move |action| {
                     let Some(window) = on_tab.upgrade() else { return };
                     match action {
+                        TabAction::Home => window.show_home(),
                         TabAction::Select(id) => window.select_project(id),
                         TabAction::Place(id, place) => window.place_project(id, place),
                         TabAction::PutCategory(id, project) => {
@@ -193,6 +199,12 @@ impl Window {
                         TabAction::Menu(id, tab, at) => window.project_menu(&tab, at, id),
                     }
                 }),
+                home: Rc::new(Home::new(&account.email, move |id| {
+                    if let Some(window) = on_card.upgrade() {
+                        window.open_note(id);
+                    }
+                })),
+                at_home: Cell::new(true),
                 content: gtk::Stack::new(),
                 banner: adw::Banner::new(tr!(
                     "The session has ended. Changes are kept on this computer",
@@ -318,6 +330,7 @@ impl Window {
         self.outer.set_start_child(Some(self.categories.widget()));
         self.outer.set_end_child(Some(&self.inner));
         self.content.add_named(&self.outer, Some("project"));
+        self.content.add_named(self.home.widget(), Some("home"));
 
         let create = gtk::Button::builder()
             .label(tr!("Create Project", "Создать проект"))
@@ -422,9 +435,13 @@ impl Window {
             let name = Hotkey::Project(place).action();
             self.action(&name, move |w| w.tabs.select(place));
         }
-        self.action("search", |w| w.notes.focus_search());
+        self.action("search", |w| {
+            w.leave_home();
+            w.notes.focus_search();
+        });
         self.action("redraw-dates", |w| {
             w.notes.redraw();
+            w.home.redraw();
             w.reload();
         });
         self.action("trash", Self::show_trash);
@@ -536,17 +553,30 @@ impl Window {
             Some((x.parse().ok()?, y.parse().ok()?))
         });
         let put = move |window: &adw::ApplicationWindow| {
-            let size = (window.width(), window.height());
             let screens = placement::screens(window);
+            let size = window.default_size();
             if let Some(at) = place.and_then(|place| placement::on_screen(place, size, &screens)) {
                 placement::move_to(window, at);
             }
         };
-        // Сначала место, потом на весь экран: к этому месту окно вернётся, если его свернуть
-        // до обычного размера.
-        placement::place(&self.window, put, move |window| {
-            if maximized {
-                window.maximize();
+        if maximized {
+            // Сразу, до показа: в окне поменьше колонки сжались бы.
+            self.window.maximize();
+            let waits = Cell::new(true);
+            self.window.connect_maximized_notify(move |window| {
+                // Если окно тащат за заголовок, оно остаётся под указателем.
+                if !window.is_maximized() && waits.replace(false) && !placement::pressed(window) {
+                    placement::after_resize(window, put);
+                }
+            });
+        }
+        // Пока размер уточнялся, колонки могли сжаться.
+        let columns = [&self.outer, &self.inner].map(|paned| (paned.downgrade(), paned.position()));
+        placement::place(&self.window, put, move |_| {
+            for (paned, position) in &columns {
+                if let Some(paned) = paned.upgrade() {
+                    paned.set_position(*position);
+                }
             }
         });
     }
@@ -669,6 +699,7 @@ impl Window {
                     self.follow_files(false);
                     self.files.retry();
                     self.editor.ask_images();
+                    self.load_storage();
                 }
             }
             Event::Changed => {
@@ -1064,7 +1095,8 @@ impl Window {
         self.project.set(project);
         if changed || self.tabs.is_empty() {
             *self.projects.borrow_mut() = projects;
-            self.tabs.show(&self.projects.borrow(), project);
+            let tab = project.filter(|_| !self.at_home.get());
+            self.tabs.show(&self.projects.borrow(), tab);
         }
         self.update_status();
         let Some(project) = project else {
@@ -1072,6 +1104,10 @@ impl Window {
             self.editor.open(None);
             return;
         };
+        if self.at_home.get() {
+            self.check(Home::show(&self.home, &self.store, &self.projects.borrow()));
+            return self.content.set_visible_child_name("home");
+        }
         self.content.set_visible_child_name("project");
 
         let Some(categories) = self.check(self.store.categories(project)) else { return };
@@ -1148,11 +1184,20 @@ impl Window {
     }
 
     pub fn select_project(&self, id: Id) {
-        if self.project.get() == Some(id) {
+        let from_home = self.at_home.get();
+        if self.project.get() == Some(id) && !from_home {
             return;
         }
         self.arriving.set(None);
-        self.remember_position();
+        if self.project.get() == Some(id) && self.editor.note().is_some() {
+            self.at_home.set(false);
+            self.projects.borrow_mut().clear();
+            return self.queue_reload();
+        }
+        // На обзоре при запуске в проекте ещё ничего не открыто.
+        if !from_home || self.editor.note().is_some() {
+            self.remember_position();
+        }
         let place = self.places.borrow().get(&id).copied();
         let (filter, note) = place.unwrap_or((NoteFilter::All, None));
         // Заметку могли удалить или унести: тогда список выберет другую.
@@ -1165,7 +1210,59 @@ impl Window {
         self.project.set(Some(id));
         self.filter.set(filter);
         self.notes.clear_search();
+        if self.at_home.replace(false) {
+            self.projects.borrow_mut().clear();
+        }
         self.queue_reload();
+    }
+
+    fn show_home(&self) {
+        if self.at_home.get() {
+            return;
+        }
+        // Вкладки перестроятся: сохранить заметку могло и не получиться.
+        self.projects.borrow_mut().clear();
+        if self.editor.flush() {
+            self.arriving.set(None);
+            self.remember_position();
+            self.at_home.set(true);
+            self.load_storage();
+        }
+        self.queue_reload();
+    }
+
+    /// Возвращает из обзора в проект, где были до него. Не для обработчиков вкладок:
+    /// они перестраиваются сразу.
+    pub fn leave_home(&self) {
+        if self.at_home.replace(false) {
+            self.projects.borrow_mut().clear();
+            self.reload();
+        }
+    }
+
+    /// Открывает заметку с обзора.
+    fn open_note(&self, id: Id) {
+        self.arriving.set(None);
+        self.notes.clear_search();
+        if self.editor.note() == Some(id) || self.editor.open(Some(id)) {
+            self.show_place(id);
+        }
+        self.queue_reload();
+    }
+
+    /// Занятое место знает только сервер.
+    fn load_storage(&self) {
+        let Some(remote) = self.remote.borrow().clone().filter(|_| self.at_home.get()) else {
+            return;
+        };
+        let this = self.this.clone();
+        request(&remote, HttpRemote::storage, move |result| {
+            if let (Some(window), Ok(used)) = (this.upgrade(), result)
+                && !window.logging_out.get()
+            {
+                window.home.storage_loaded(&window.store, &used);
+            }
+        });
     }
 
     fn project_menu(&self, tab: &gtk::ToggleButton, at: Option<(f64, f64)>, id: Id) {
@@ -1409,6 +1506,7 @@ impl Window {
             }
             NoteAction::New => {
                 self.arriving.set(None);
+                self.leave_home();
                 if !self.editor.flush() {
                     return;
                 }
@@ -1472,6 +1570,10 @@ impl Window {
     /// Переходит туда, где лежит найденная заметка, если сейчас открыто другое место.
     fn show_place(&self, id: Id) {
         let Some(Some(note)) = self.check(self.store.note(id)) else { return };
+        if self.at_home.replace(false) {
+            self.projects.borrow_mut().clear();
+            self.queue_reload();
+        }
         let category = note.info.category;
         let visible = match self.filter.get() {
             NoteFilter::All => true,
@@ -1522,7 +1624,11 @@ impl Window {
             // Пока поток останавливался, окно могли закрыть.
             if window.window.is_visible() {
                 window.window.close();
-                Window::show(&window.app, window.store.clone(), window.account.clone(), tokens);
+                let next =
+                    Window::show(&window.app, window.store.clone(), window.account.clone(), tokens);
+                if !window.at_home.get() {
+                    next.leave_home();
+                }
             }
             drop(hold);
         });

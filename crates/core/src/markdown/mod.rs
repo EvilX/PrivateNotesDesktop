@@ -3,11 +3,13 @@
 //! Каждый блок помнит свой исходник, поэтому незатронутые блоки записываются байт
 //! в байт. То, что модель не выражает, остаётся блоком `Raw` с исходным markdown.
 
+mod excerpt;
 mod image_size;
 mod inline;
 mod parse;
 mod render;
 
+pub use excerpt::excerpt;
 pub use image_size::{split_alt, with_width};
 pub use parse::{parse, replace_target};
 pub use render::render;

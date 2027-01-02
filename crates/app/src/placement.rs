@@ -6,6 +6,9 @@ use gdk4_x11::{X11Display, X11Monitor, X11Surface};
 use gtk::glib;
 use std::cell::Cell;
 
+/// Сколько кадров ждать размера. Потом окно показывается как есть.
+const LONGEST: u32 = 60;
+
 /// Левый верхний угол, ширина и высота.
 pub type Area = (i32, i32, i32, i32);
 
@@ -74,8 +77,9 @@ pub fn screens(window: &impl IsA<gtk::Window>) -> Vec<Area> {
     monitors.filter_map(|m| m.downcast::<X11Monitor>().ok()).map(|m| area(&m)).collect()
 }
 
-/// Ставит окно, когда оно впервые появится. Пока оно не на своём месте, его не видно:
-/// иначе оно бы прыгнуло. `placed` вызывается, когда место уже выбрано.
+/// Ставит окно, когда оно впервые появится. Пока оно не на своём месте и не своего
+/// размера, его не видно: иначе оно бы прыгнуло. Развёрнутое окно `put` не трогает.
+/// `placed` вызывается один раз, когда размер уже не изменится.
 pub fn place<W: IsA<gtk::Window> + IsA<gtk::Widget>>(
     window: &W,
     put: impl Fn(&W) + 'static,
@@ -84,24 +88,66 @@ pub fn place<W: IsA<gtk::Window> + IsA<gtk::Widget>>(
     if !WidgetExt::display(window).is::<X11Display>() {
         return placed(window);
     }
+    // Запрошено до показа: оконный менеджер развернёт окно не сразу.
+    let maximize = window.is_maximized();
     window.set_opacity(0.0);
-    let frames = Cell::new(0);
+    let (frames, width) = (Cell::new(0), Cell::new(0));
     window.add_tick_callback(move |window, _| {
-        // Сначала оконный менеджер ставит окно сам.
+        // Сначала оконный менеджер ставит окно сам, а размер уточняется после показа.
         frames.set(frames.get() + 1);
-        match frames.get() {
-            3 => put(window),
-            6 => {
-                // Размер мог уточниться после первого показа.
-                put(window);
-                placed(window);
-                window.set_opacity(1.0);
-                return glib::ControlFlow::Break;
-            }
-            _ => {}
+        if !maximize && matches!(frames.get(), 3 | 6) {
+            put(window);
+        }
+        let steady = width.replace(window.width()) == window.width();
+        let grown = !maximize || screen(window).is_none_or(|area| window.width() >= area.2);
+        if frames.get() >= LONGEST || frames.get() >= 6 && steady && grown {
+            placed(window);
+            window.set_opacity(1.0);
+            return glib::ControlFlow::Break;
         }
         glib::ControlFlow::Continue
     });
+}
+
+/// Ставит окно, которое только что перестало быть развёрнутым: тень вокруг него
+/// появляется не сразу, а место считается вместе с ней.
+pub fn after_resize<W: IsA<gtk::Window> + IsA<gtk::Widget>>(
+    window: &W,
+    put: impl Fn(&W) + 'static,
+) {
+    let frames = Cell::new(0);
+    window.add_tick_callback(move |window, _| {
+        frames.set(frames.get() + 1);
+        if frames.get() < 4 {
+            return glib::ControlFlow::Continue;
+        }
+        if !window.is_maximized() {
+            put(window);
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// Нажата ли кнопка мыши: окно могут тащить.
+pub fn pressed(window: &impl IsA<gtk::Window>) -> bool {
+    let Some((display, surface)) = x11(window) else { return false };
+    let (mut root, mut child, mut mask) = (0, 0, 0);
+    let (mut a, mut b, mut c, mut d) = (0, 0, 0, 0);
+    // SAFETY: дисплей и окно живы, вызов идёт из потока GTK.
+    unsafe {
+        x11::xlib::XQueryPointer(
+            display.xdisplay().cast(),
+            surface.xid(),
+            &mut root,
+            &mut child,
+            &mut a,
+            &mut b,
+            &mut c,
+            &mut d,
+            &mut mask,
+        );
+    }
+    mask & x11::xlib::Button1Mask != 0
 }
 
 /// Прежнее место окна, сдвинутое так, чтобы окно было на экране целиком. `None`, если

@@ -434,3 +434,20 @@ fn image_size_is_read_from_the_caption() {
     assert_eq!(with_width("План|300x200", Some(50)), "План|50");
     assert_eq!(with_width("План|300", None), "План");
 }
+
+#[test]
+fn excerpt_is_the_first_lines_without_markup() {
+    for (text, lines) in [
+        (
+            "# План\n\nкупить **краску** и [кисти](http://a.b)\n\n\nтретья\n\nчетвёртая\n",
+            "План\nкупить краску и кисти\nтретья",
+        ),
+        ("- [x] a\n- [ ] b\n- [ ] c\n- [ ] d", "☑ a\n☐ b\n☐ c"),
+        ("3. x\n4. y", "3. x\n4. y"),
+        ("| a | b |\n|-|-|\n| 1<br>2 | 3 |", "a · b\n1 2 · 3"),
+        ("![План|300](attachment:1)\n\n```\nлс\n\nps\n```", "План\nлс\nps"),
+        ("", ""),
+    ] {
+        assert_eq!(excerpt(text, 3), lines, "{text:?}");
+    }
+}

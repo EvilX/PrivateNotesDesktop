@@ -4,6 +4,7 @@ pub mod buffer;
 mod images;
 pub mod table;
 mod table_bar;
+mod title;
 mod toolbar;
 mod view;
 
@@ -30,7 +31,6 @@ const AUTOSAVE: Duration = Duration::from_secs(1);
 const MODE: &str = "editor_mode";
 const SAVE_RETRY: Duration = Duration::from_secs(10);
 /// Ограничения сервера.
-const MAX_TITLE: i32 = 500;
 const MAX_TEXT: usize = 1_000_000;
 
 /// Сочетание и то, что оно делает.
@@ -125,7 +125,8 @@ impl FilesButton {
         let button = gtk::ToggleButton::builder()
             .child(&content)
             .focus_on_click(false)
-            .valign(gtk::Align::Center)
+            .valign(gtk::Align::Start)
+            .margin_top(6)
             .margin_end(8)
             .css_classes(["flat"])
             .build();
@@ -168,7 +169,7 @@ fn scrolled(view: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
 pub struct Editor {
     store: Rc<Store>,
     root: gtk::Stack,
-    title: gtk::Entry,
+    title: title::Title,
     view: RichView,
     rich: Rc<RichBuffer>,
     /// Исходник. Пока открыт он, оформленный текст отстаёт и обновится при возврате.
@@ -216,13 +217,7 @@ impl Editor {
             .build();
         text_view(&source);
 
-        let title = gtk::Entry::builder()
-            .placeholder_text(tr!("Title", "Заголовок"))
-            .max_length(MAX_TITLE)
-            .has_frame(false)
-            .hexpand(true)
-            .css_classes(["title-2", "note-title"])
-            .build();
+        let title = title::Title::new();
         let warning = gtk::Label::builder()
             .wrap(true)
             .xalign(0.0)
@@ -312,7 +307,7 @@ impl Editor {
             this: this.clone(),
         });
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        header.append(&editor.title);
+        header.append(editor.title.widget());
         header.append(&editor.files.button);
         page.append(&header);
         page.append(editor.toolbar.widget());
@@ -341,9 +336,9 @@ impl Editor {
             let changed = changed.clone();
             move |_| changed()
         });
-        self.title.connect_changed(move |_| changed());
+        self.title.connect_changed(move || changed());
         let focus = self.with(Self::focus_text);
-        self.title.connect_activate(move |_| focus());
+        self.title.connect_leave(focus);
 
         let left = self.with(|e| {
             // is_focus в этот момент ещё отвечает по-старому.
@@ -552,11 +547,15 @@ impl Editor {
     }
 
     pub fn title(&self) -> String {
-        self.title.text().into()
+        self.title.text()
+    }
+
+    pub fn title_view(&self) -> &gtk::TextView {
+        self.title.view()
     }
 
     pub fn focus_title(&self) {
-        self.title.grab_focus();
+        self.title.view().grab_focus();
     }
 
     pub fn focus_text(&self) {
@@ -838,11 +837,9 @@ impl Editor {
     }
 
     fn set_title(&self, title: &str) {
-        if self.title.text() != title {
-            self.loading.set(true);
-            self.title.set_text(title);
-            self.loading.set(false);
-        }
+        self.loading.set(true);
+        self.title.set_text(title);
+        self.loading.set(false);
     }
 
     /// Закрывает заметку без сохранения.
@@ -875,9 +872,7 @@ impl Editor {
         };
         let blocks = parse(&note.text);
         self.loading.set(true);
-        if self.title.text() != note.info.title {
-            self.title.set_text(&note.info.title);
-        }
+        self.title.set_text(&note.info.title);
         self.show(&blocks, 0);
         if self.markdown.get() {
             self.open_source(&note.text);

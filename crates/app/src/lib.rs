@@ -7,6 +7,7 @@ pub mod dialogs;
 pub mod dragging;
 pub mod editor;
 pub mod files;
+pub mod home;
 pub mod hotkeys;
 mod hotkeys_page;
 pub mod i18n;
