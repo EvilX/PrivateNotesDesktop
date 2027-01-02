@@ -27,7 +27,8 @@ fn item(level: u8, number: Option<u64>, checked: Option<bool>, t: &str) -> Block
 fn table(align: &[Align], rows: &[&[&str]]) -> Block {
     let cell = |t: &&str| if t.is_empty() { vec![] } else { vec![text(t)] };
     let rows = rows.iter().map(|row| row.iter().map(cell).collect()).collect();
-    block(Kind::Table(Table { align: align.to_vec(), rows }), vec![])
+    let table = Table { rows, align: align.to_vec(), ..Table::default() };
+    normalize(vec![block(Kind::Table(table), vec![])]).remove(0)
 }
 
 #[test]
@@ -304,6 +305,9 @@ fn markdownish() -> impl Strategy<Value = String> {
         Just("](x)"),
         Just("[x]: y"),
         Just("<b>"),
+        Just("<span style=\"color:#c01c28\">"),
+        Just("</span>"),
+        Just("<!-- bg:#c5ecc9 -->"),
         Just("---"),
         Just("\\"),
         Just("\r\n"),
@@ -321,6 +325,11 @@ fn markdownish() -> impl Strategy<Value = String> {
     prop::collection::vec(piece, 0..25).prop_map(|v| v.concat())
 }
 
+fn color() -> impl Strategy<Value = Option<Color>> + Clone {
+    prop::option::weighted(0.2, prop_oneof!["#[0-9a-f]{6}", Just("#c01c28".to_owned())])
+        .prop_map(|color| color.map(|color| color.parse().unwrap()))
+}
+
 fn span() -> impl Strategy<Value = Span> {
     let style = (
         any::<bool>(),
@@ -328,13 +337,17 @@ fn span() -> impl Strategy<Value = Span> {
         any::<bool>(),
         prop::bool::weighted(0.2),
         prop::option::weighted(0.2, "[a-z:/ ()&<>]{0,6}"),
+        color(),
+        color(),
     )
-        .prop_map(|(bold, italic, strike, code, link)| Style {
+        .prop_map(|(bold, italic, strike, code, link, ink, marker)| Style {
             bold,
             italic,
             strike,
             code,
             link,
+            ink,
+            marker,
         });
     prop_oneof![
         8 => ("[ab* _`~\\[\\]()<>&;#!.\\-+=|1\"\u{2028}б\\\\]{1,6}", style)
@@ -359,9 +372,12 @@ fn model() -> impl Strategy<Value = Vec<Block>> {
         prop_oneof![Just(Align::None), Just(Align::Left), Just(Align::Center), Just(Align::Right)];
     let table = (1..4usize).prop_flat_map(move |columns| {
         let rows = prop::collection::vec(prop::collection::vec(cell(), columns), 1..4);
-        (prop::collection::vec(align.clone(), columns), rows)
+        let colors = prop::collection::vec(prop::collection::vec(color(), columns), 1..4);
+        (prop::collection::vec(align.clone(), columns), rows, colors)
     });
-    let table = table.prop_map(|(align, rows)| block(Kind::Table(Table { align, rows }), vec![]));
+    let table = table.prop_map(|(align, rows, colors)| {
+        block(Kind::Table(Table { align, rows, colors }), vec![])
+    });
     prop::collection::vec(prop_oneof![6 => rich, 1 => code, 1 => table], 0..6)
 }
 
@@ -449,5 +465,95 @@ fn excerpt_is_the_first_lines_without_markup() {
         ("", ""),
     ] {
         assert_eq!(excerpt(text, 3), lines, "{text:?}");
+    }
+}
+
+#[test]
+fn colors_are_read_and_written() {
+    let color = |c: &str| Some(c.parse::<Color>().unwrap());
+    let source = "Был <span style=\"color:#c01c28\">срок **до** 5</span> и \
+        <span style=\"color:#1a5fb4;background-color:#fbeaa0\">оба</span>.\n\n\
+        | <!-- bg:#cbdffa -->Имя | Цена |\n| - | - |\n| Краска | <!-- bg:#c5ecc9 --> |\n";
+    let blocks = parse(source);
+    let red = |t: &str, bold| {
+        styled(t, |s| {
+            s.ink = color("#c01c28");
+            s.bold = bold;
+        })
+    };
+    let both = styled("оба", |s| {
+        s.ink = color("#1a5fb4");
+        s.marker = color("#fbeaa0");
+    });
+    assert_eq!(
+        blocks[0].spans,
+        [
+            text("Был "),
+            red("срок ", false),
+            red("до", true),
+            red(" 5", false),
+            text(" и "),
+            both,
+            text(".")
+        ]
+    );
+    let Kind::Table(table) = &blocks[1].kind else { panic!("{blocks:?}") };
+    assert_eq!(table.colors, [[color("#cbdffa"), None], [None, color("#c5ecc9")]]);
+    assert_eq!(table.rows[0][0], [text("Имя")]);
+
+    let bare = blocks.into_iter().map(|b| Block { source: None, ..b }).collect::<Vec<_>>();
+    let out = render(&bare);
+    assert!(out.contains("<span style=\"color:#c01c28\">срок **до** 5</span>"), "{out}");
+    assert!(
+        out.contains("<span style=\"color:#1a5fb4;background-color:#fbeaa0\">оба</span>"),
+        "{out}"
+    );
+    assert!(out.contains("| <!-- bg:#cbdffa -->Имя |"), "{out}");
+    assert_eq!(parse(&out), bare);
+
+    // Запись чуть иначе, как её мог бы сделать человек.
+    let same = parse("<SPAN STYLE=\"Color : #C01C28 ;\">a</SPAN>");
+    assert_eq!(same[0].spans, [styled("a", |s| s.ink = color("#c01c28"))]);
+}
+
+/// Ссылку, в которой меняется цвет, приходится делить на две.
+#[test]
+fn color_changes_inside_a_link() {
+    let link = |t: &str, ink: Option<&str>| {
+        styled(t, |s| {
+            s.link = Some("u".into());
+            s.ink = ink.map(|c| c.parse().unwrap());
+        })
+    };
+    let spans = vec![link("a\u{2028}", None), link("b", Some("#c01c28")), link(" c", None)];
+    let blocks = normalize(vec![block(Kind::Paragraph, spans)]);
+    let out = render(&blocks);
+    assert_eq!(out, "[a](u)\\\n<span style=\"color:#c01c28\">[b](u)</span>[ c](u)\n");
+    assert_eq!(parse(&out), blocks);
+}
+
+/// Понимается только эта запись: остальное показывается исходником.
+#[test]
+fn other_html_is_not_a_color() {
+    for source in [
+        "<span>a</span>",
+        "<span style=\"color:red\">a</span>",
+        "<span style=\"color:#fff\">a</span>",
+        "<span style=\"color:#c01c28;position:fixed\">a</span>",
+        "<span style=\"color:#c01c28;color:#c01c28\">a</span>",
+        "<span style=\"color:url(x)\">a</span>",
+        "<span class=\"x\" style=\"color:#c01c28\">a</span>",
+        "<span style=\"color:#c01c28\" onclick=\"x\">a</span>",
+        "<span style='color:#c01c28'>a</span>",
+        "<span style=\"color:#c01c28\">a",
+        "a</span>",
+        "**<span style=\"color:#c01c28\">a**</span>",
+        "| a <!-- bg:#c5ecc9 --> |\n|-|",
+        "| <!-- bg:red -->a |\n|-|",
+    ] {
+        assert_eq!(parse(source)[0].kind, Kind::Raw, "{source}");
+    }
+    for color in ["#ffff", "c01c28", "#+01c28", "#c01c2", "#c01c288", "#é1c28"] {
+        assert!(color.parse::<Color>().is_err(), "{color}");
     }
 }

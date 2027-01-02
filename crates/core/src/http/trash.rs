@@ -73,6 +73,10 @@ impl HttpRemote {
         self.delete(&path("files", id))
     }
 
+    pub fn rename_attachment(&self, id: ServerId, name: &str) -> Result<RAttachment> {
+        self.json("PATCH", &format!("/attachments/{id}"), json!({"filename": name}))
+    }
+
     pub fn move_attachment(&self, id: ServerId, note: ServerId) -> Result<RAttachment> {
         self.json("PATCH", &format!("/attachments/{id}"), json!({"note": note}))
     }

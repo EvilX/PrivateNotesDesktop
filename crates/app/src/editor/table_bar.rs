@@ -1,5 +1,6 @@
 //! Инструменты таблицы под панелью редактора.
 
+use super::color_button::{ColorButton, Target};
 use super::table::TableCommand;
 use super::{Editor, TableState};
 use crate::tr;
@@ -15,6 +16,7 @@ pub struct TableBar {
     root: gtk::ScrolledWindow,
     insert: gtk::MenuButton,
     buttons: Vec<(TableCommand, gtk::Widget)>,
+    pub color: Rc<ColorButton>,
     /// Кнопки меняет сам редактор, а не пользователь.
     updating: Rc<Cell<bool>>,
 }
@@ -39,6 +41,7 @@ impl TableBar {
 
         let updating = Rc::new(Cell::new(false));
         let mut buttons = Vec::new();
+        let color = ColorButton::new(Target::Cell, editor.clone());
         use TableCommand::*;
         for group in [
             &[
@@ -83,6 +86,10 @@ impl TableBar {
             &[(Delete, "notes-table-delete", tr!("Delete Table", "Удалить таблицу"))],
         ] {
             bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+            if group.iter().any(|(command, ..)| *command == Delete) {
+                bar.append(color.widget());
+                bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+            }
             for (command, icon, tip) in group {
                 let command = *command;
                 let (editor, updating) = (editor.clone(), updating.clone());
@@ -118,7 +125,7 @@ impl TableBar {
             .child(&bar)
             .visible(false)
             .build();
-        let bar = TableBar { root, insert, buttons, updating };
+        let bar = TableBar { root, insert, buttons, color, updating };
         bar.update(None);
         bar
     }
@@ -131,6 +138,8 @@ impl TableBar {
     pub fn update(&self, state: Option<TableState>) {
         self.updating.set(true);
         self.insert.set_sensitive(state.is_none());
+        self.color.widget().set_sensitive(state.is_some());
+        self.color.update(state.and_then(|s| s.color));
         for (command, button) in &self.buttons {
             button.set_sensitive(state.is_some_and(|s| match command {
                 TableCommand::RowUp => s.row > 0,

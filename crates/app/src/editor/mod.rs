@@ -1,7 +1,9 @@
 //! Редактор заметки: заголовок, панель кнопок, текст, автосохранение.
 
 pub mod buffer;
+pub mod color_button;
 mod images;
+mod link_bar;
 pub mod table;
 mod table_bar;
 mod title;
@@ -13,10 +15,11 @@ use crate::size::format_size;
 use crate::tr;
 use adw::prelude::*;
 use buffer::RichBuffer;
+use color_button::{ColorButton, Target};
 use gtk::{gdk, gio, glib};
 use private_notes_core::history::History;
 use private_notes_core::markdown::{
-    Align, Block, Kind, Span, Style, Table, parse, reconcile, render, split_alt, with_width,
+    Align, Block, Color, Kind, Span, Style, Table, parse, reconcile, render, split_alt, with_width,
 };
 use private_notes_core::store::{Error, Id, Note, Store};
 use std::cell::{Cell, RefCell};
@@ -26,6 +29,8 @@ use std::time::{Duration, Instant};
 use table::{TableCell, TableCommand, TableView};
 use view::RichView;
 
+/// Ссылка на файл заметки.
+const ATTACHMENT: &str = "attachment:";
 const AUTOSAVE: Duration = Duration::from_secs(1);
 /// Чем открывать текст: оформленным или исходником.
 const MODE: &str = "editor_mode";
@@ -96,6 +101,8 @@ pub struct TableState {
     pub rows: usize,
     pub columns: usize,
     pub align: Align,
+    /// Фон ячейки.
+    pub color: Option<Color>,
 }
 
 /// Заметка в том виде, в каком её знает база.
@@ -183,6 +190,7 @@ pub struct Editor {
     files: FilesButton,
     toolbar: toolbar::Toolbar,
     table_bar: table_bar::TableBar,
+    link_bar: link_bar::LinkBar,
     /// Последняя ячейка, в которой был курсор, если с тех пор он не вернулся в текст.
     active_cell: RefCell<Option<(glib::WeakRef<TableView>, usize, usize)>>,
     warning: gtk::Label,
@@ -275,6 +283,7 @@ impl Editor {
         let editor = Rc::new_cyclic(|this: &Weak<Editor>| Editor {
             toolbar: toolbar::Toolbar::new(this.clone()),
             table_bar: table_bar::TableBar::new(this.clone()),
+            link_bar: link_bar::LinkBar::new(this.clone()),
             active_cell: RefCell::new(None),
             store,
             root,
@@ -314,6 +323,8 @@ impl Editor {
         page.append(editor.table_bar.widget());
         page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         page.append(&editor.split);
+        // Под текстом: сверху строка сдвигала бы его при каждом щелчке по ссылке.
+        page.append(editor.link_bar.widget());
         page.append(&editor.warning);
         editor.connect();
         editor.files.update();
@@ -1121,25 +1132,28 @@ impl Editor {
         let Some(url) = view.iter_at_location(x, y).and_then(|at| rich.link_at(&at)) else {
             return false;
         };
-        if let Some(id) = url.strip_prefix("attachment:").and_then(|id| id.parse().ok()) {
-            self.emit(EditorEvent::OpenFile(id));
-            return true;
+        self.follow_link(&url);
+        true
+    }
+
+    /// Открывает ссылку в браузере, а файл заметки — в программе по умолчанию.
+    fn follow_link(&self, url: &str) {
+        if let Some(id) = url.strip_prefix(ATTACHMENT).and_then(|id| id.parse().ok()) {
+            return self.emit(EditorEvent::OpenFile(id));
         }
         let lower = url.to_lowercase();
         if !["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
-            self.emit(EditorEvent::Message(
+            return self.emit(EditorEvent::Message(
                 tr!("This link cannot be opened", "Такую ссылку открыть нельзя").into(),
             ));
-            return true;
         }
         let window = self.view.root().and_downcast::<gtk::Window>();
-        gtk::UriLauncher::new(&url).launch(window.as_ref(), gio::Cancellable::NONE, |_| ());
-        true
+        gtk::UriLauncher::new(url).launch(window.as_ref(), gio::Cancellable::NONE, |_| ());
     }
 
     pub(crate) fn ask_link(&self) {
         let rich = self.active();
-        let current = rich.current_style().link.unwrap_or_default();
+        let current = rich.current_link().unwrap_or_default();
         let entry = gtk::Entry::builder()
             .text(&current)
             .placeholder_text("https://")
@@ -1428,13 +1442,24 @@ impl Editor {
         }
         self.toolbar.update(&active);
         self.table_bar.update(self.table_state());
+        let link = active.current_link().filter(|_| !self.markdown.get());
+        self.link_bar.update(link.as_deref());
+    }
+
+    fn color_button(&self, target: Target) -> Rc<ColorButton> {
+        match target {
+            Target::Ink => self.toolbar.colors[0].clone(),
+            Target::Marker => self.toolbar.colors[1].clone(),
+            Target::Cell => self.table_bar.color.clone(),
+        }
     }
 
     pub fn table_state(&self) -> Option<TableState> {
         let active = self.active_cell()?;
         let (rows, columns) = active.table.size();
         let align = active.table.align(active.column);
-        Some(TableState { row: active.row, column: active.column, rows, columns, align })
+        let color = active.table.cell_color(active.row, active.column);
+        Some(TableState { row: active.row, column: active.column, rows, columns, align, color })
     }
 
     /// Открывает или прячет инструменты таблицы. В исходнике им нечего делать.

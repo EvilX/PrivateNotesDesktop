@@ -2,6 +2,7 @@
 
 use super::Editor;
 use super::buffer::{RichBuffer, heading_scale};
+use super::color_button::{ColorButton, Target};
 use crate::tr;
 use gtk::pango;
 use gtk::prelude::*;
@@ -13,6 +14,8 @@ pub struct Toolbar {
     root: gtk::ScrolledWindow,
     kinds: gtk::DropDown,
     styles: [gtk::ToggleButton; 4],
+    /// Цвет текста и фон под ним.
+    pub colors: [Rc<ColorButton>; 2],
     /// Маркированный, нумерованный, чекбоксы, цитата.
     blocks: [gtk::ToggleButton; 4],
     markdown: gtk::ToggleButton,
@@ -195,6 +198,8 @@ impl Toolbar {
         ];
         bar.append(&separator());
         styles.iter().for_each(|b| bar.append(b));
+        let colors = [Target::Ink, Target::Marker].map(|t| ColorButton::new(t, editor.clone()));
+        colors.iter().for_each(|b| bar.append(b.widget()));
         bar.append(&separator());
         blocks.iter().for_each(|b| bar.append(b));
         let table = gtk::ToggleButton::builder()
@@ -263,7 +268,7 @@ impl Toolbar {
             .child(&bar)
             .build();
         let toolbar =
-            Toolbar { root, kinds, styles, blocks, markdown, table, formatting, updating };
+            Toolbar { root, kinds, styles, colors, blocks, markdown, table, formatting, updating };
         toolbar.set_markdown(false);
         toolbar
     }
@@ -310,6 +315,8 @@ impl Toolbar {
         {
             button.set_active(on);
         }
+        self.colors[0].update(style.ink);
+        self.colors[1].update(style.marker);
         let (mut bullet, mut number, mut check) = (false, false, false);
         if let Kind::Item { number: n, checked, .. } = &kind {
             check = checked.is_some();

@@ -1,6 +1,6 @@
 //! Вложения заметки: список, добавление, открытие, сохранение и удаление.
 
-use crate::dialogs::{confirm, popup_menu};
+use crate::dialogs::{ask_name, confirm, popup_menu};
 use crate::dragging::{self, Item};
 use crate::online::{Rows, icon_button, message, request, row};
 use crate::size::format_size;
@@ -400,6 +400,7 @@ impl Files {
                         |files, file| (files.listener)(FileEvent::Insert(file.clone())),
                     ),
                     item(tr!("Save As…", "Сохранить как…"), Self::save),
+                    item(tr!("Rename…", "Переименовать…"), Self::ask_rename),
                     item(
                         tr!("Move to Another Note…", "Перенести в другую заметку…"),
                         |files, file| (files.listener)(FileEvent::Move(file.clone())),
@@ -538,6 +539,36 @@ impl Files {
                 },
             );
         });
+    }
+
+    fn ask_rename(&self, file: &RAttachment) {
+        let (this, id, old) = (self.this.clone(), file.id, file.filename.clone());
+        let heading = tr!("Rename File", "Переименовать файл");
+        ask_name(&self.root, heading, &file.filename, move |name| {
+            if let Some(files) = this.upgrade()
+                && name != old
+            {
+                files.rename(id, name);
+            }
+        });
+    }
+
+    pub fn rename(&self, id: ServerId, name: &str) {
+        let Some(remote) = self.remote.borrow().clone() else { return };
+        let (this, name) = (self.this.clone(), name.to_owned());
+        request(
+            &remote,
+            move |r| r.rename_attachment(id, &name),
+            move |result| {
+                // Имя хранит и скачанная копия: с прежним она открывалась бы дальше.
+                let _ = std::fs::remove_dir_all(cache_dir().join(id.to_string()));
+                let Some(files) = this.upgrade() else { return };
+                if let Err(e) = result {
+                    files.message(&message(&e));
+                }
+                files.load();
+            },
+        );
     }
 
     fn ask_delete(&self, file: &RAttachment) {

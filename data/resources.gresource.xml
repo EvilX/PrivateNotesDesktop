@@ -12,5 +12,8 @@
     <file alias="scalable/actions/notes-column-right-symbolic.svg">icons/notes-column-right-symbolic.svg</file>
     <file alias="scalable/actions/notes-column-delete-symbolic.svg">icons/notes-column-delete-symbolic.svg</file>
     <file alias="scalable/actions/notes-table-delete-symbolic.svg">icons/notes-table-delete-symbolic.svg</file>
+    <file alias="scalable/actions/notes-ink-symbolic.svg">icons/notes-ink-symbolic.svg</file>
+    <file alias="scalable/actions/notes-marker-symbolic.svg">icons/notes-marker-symbolic.svg</file>
+    <file alias="scalable/actions/notes-cell-color-symbolic.svg">icons/notes-cell-color-symbolic.svg</file>
   </gresource>
 </gresources>

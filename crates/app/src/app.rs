@@ -93,6 +93,13 @@ pub fn styles() {
              .in-table { caret-color: transparent; }
              .note-cell { caret-color: currentColor; }
              .note-cell-header { font-weight: bold; }
+             .note-cell.on-dark { color: #ffffff; }
+             .note-cell.on-light { color: #1d1d20; }
+             button.color-on { background: alpha(currentColor, 0.15); }
+             .color-arrow > button { padding: 0 2px; min-width: 14px; }
+             .color-swatch { padding: 4px; min-width: 24px; min-height: 24px; }
+             .link-bar { border-top: 1px solid alpha(currentColor, 0.1); }
+             .link-open { color: var(--accent-color); font-weight: normal; }
              .table-sizes { border-spacing: 3px; }
              .table-sizes button { min-width: 24px; min-height: 24px; padding: 0; border-radius: 4px;
                  background: none; border: 1px solid alpha(currentColor, 0.25); box-shadow: none; }

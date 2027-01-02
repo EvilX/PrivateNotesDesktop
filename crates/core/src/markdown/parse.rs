@@ -1,4 +1,5 @@
-use super::{Align, Block, Kind, LINE_BREAK, Source, Span, Style, Table, plain_spans};
+use super::color::{is_end, read_cell, read_span};
+use super::{Align, Block, Color, Kind, LINE_BREAK, Source, Span, Style, Table, plain_spans};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, LinkType, OffsetIter, Options, Parser, Tag};
 use std::ops::Range;
 
@@ -55,8 +56,18 @@ fn push(out: &mut Vec<Span>, text: &str, style: Style) {
 
 /// `None`, если в тексте есть то, чего модель не выражает.
 fn inline(nodes: &[Node], style: &Style, out: &mut Vec<Span>) -> Option<()> {
+    // Стили снаружи от открытых меток цвета.
+    let mut outer: Vec<Style> = Vec::new();
+    let mut style = style.clone();
     for node in nodes {
         match &node.event {
+            Event::InlineHtml(html) if is_end(html) => style = outer.pop()?,
+            Event::InlineHtml(html) => {
+                let (ink, marker) = read_span(html)?;
+                let inner =
+                    Style { ink: ink.or(style.ink), marker: marker.or(style.marker), ..style.clone() };
+                outer.push(std::mem::replace(&mut style, inner));
+            }
             // Эти символы редактор принял бы за перенос или новый абзац.
             Event::Text(text) | Event::Code(text)
                 if text.contains([LINE_BREAK, '\u{2029}', '\r', '\n']) =>
@@ -68,10 +79,12 @@ fn inline(nodes: &[Node], style: &Style, out: &mut Vec<Span>) -> Option<()> {
             Event::SoftBreak => push(out, " ", style.clone()),
             Event::HardBreak => push(out, LINE_BREAK.encode_utf8(&mut [0; 4]), style.clone()),
             Event::Start(Tag::Image { link_type: LinkType::Inline, dest_url, title, .. })
-                if title.is_empty() && *style == Style::default() =>
+                // Цвет картинке не нужен.
+                if title.is_empty()
+                    && Style { ink: None, marker: None, ..style.clone() } == Style::default() =>
             {
                 let mut spans = Vec::new();
-                inline(&node.children, style, &mut spans)?;
+                inline(&node.children, &Style::default(), &mut spans)?;
                 let alt = match spans.as_slice() {
                     [] => String::new(),
                     [Span::Text { text, style }] if *style == Style::default() => {
@@ -101,13 +114,33 @@ fn inline(nodes: &[Node], style: &Style, out: &mut Vec<Span>) -> Option<()> {
             _ => return None,
         }
     }
-    Some(())
+    outer.is_empty().then_some(())
 }
 
 fn spans(nodes: &[Node]) -> Option<Vec<Span>> {
     let mut out = Vec::new();
     inline(nodes, &Style::default(), &mut out)?;
     Some(out)
+}
+
+/// Ячейка таблицы и её фон.
+fn cell(nodes: &[Node]) -> Option<(Vec<Span>, Option<Color>)> {
+    let Some((Node { event: Event::InlineHtml(html), .. }, rest)) = nodes.split_first() else {
+        return Some((spans(nodes)?, None));
+    };
+    let Some(color) = read_cell(html) else {
+        return Some((spans(nodes)?, None));
+    };
+    let mut spans = spans(rest)?;
+    if let (Some(Node { event: Event::Text(_), .. }), Some(Span::Text { text, .. })) =
+        (rest.first(), spans.first_mut())
+    {
+        *text = text.trim_start().to_owned();
+        if text.is_empty() {
+            spans.remove(0);
+        }
+    }
+    Some((spans, Some(color)))
 }
 
 fn list(text: &str, node: &Node, level: u8, out: &mut Vec<Piece>) -> Option<()> {
@@ -200,19 +233,20 @@ fn pieces(text: &str, node: &Node) -> Option<Vec<Piece>> {
                     Alignment::Right => Align::Right,
                 })
                 .collect();
-            let mut rows = Vec::new();
+            let (mut rows, mut colors) = (Vec::new(), Vec::new());
             for row in &node.children {
                 if cells(&text[row.range.clone()]) > align.len() {
                     return None;
                 }
-                let mut cells = Vec::new();
-                for cell in &row.children {
-                    cells.push(spans(&cell.children)?);
-                }
+                let cells: Option<Vec<_>> =
+                    row.children.iter().map(|node| cell(&node.children)).collect();
+                let (mut cells, mut backgrounds): (Vec<_>, Vec<_>) = cells?.into_iter().unzip();
                 cells.resize(align.len(), Vec::new());
+                backgrounds.resize(align.len(), None);
                 rows.push(cells);
+                colors.push(backgrounds);
             }
-            one(Kind::Table(Table { align, rows }), Vec::new())
+            one(Kind::Table(Table { align, rows, colors }), Vec::new())
         }
         Event::Start(Tag::List(_)) => {
             let mut out = Vec::new();

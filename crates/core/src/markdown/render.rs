@@ -1,5 +1,6 @@
+use super::color;
 use super::inline::{STRATEGIES, Strategy, lines};
-use super::{Align, Block, Kind, Span, Table, inline, normalize, parse};
+use super::{Align, Block, Color, Kind, Span, Table, inline, normalize, parse};
 
 /// Какие исходники использовать.
 #[derive(Clone, Copy, PartialEq)]
@@ -83,7 +84,7 @@ fn escape_pipes(text: &str, pipe: Pipe) -> String {
     out
 }
 
-fn write_cell(spans: &[Span]) -> String {
+fn write_cell(spans: &[Span], color: Option<Color>) -> String {
     let expected = inline::normalize_cell(spans);
     let spans = expected.as_slice();
     let write = |strategy, pipe| {
@@ -94,10 +95,13 @@ fn write_cell(spans: &[Span]) -> String {
             let line = if i < last { &line[..line.len() - 1] } else { line };
             escape_pipes(line, pipe)
         };
-        lines.iter().enumerate().map(line).collect::<Vec<_>>().join("<br>")
+        let text = lines.iter().enumerate().map(line).collect::<Vec<_>>().join("<br>");
+        color.map(color::write_cell).unwrap_or_default() + &text
     };
     let same = |text: &String| match parse(&format!("| {text} |\n| - |\n")).as_slice() {
-        [Block { kind: Kind::Table(table), .. }] => table.rows == [[expected.as_slice()]],
+        [Block { kind: Kind::Table(table), .. }] => {
+            table.rows == [[expected.as_slice()]] && table.colors == [[color]]
+        }
         _ => false,
     };
     [Pipe::Escaped, Pipe::AfterSlash, Pipe::Entity]
@@ -109,8 +113,14 @@ fn write_cell(spans: &[Span]) -> String {
 }
 
 fn write_table(table: &Table) -> String {
-    let rows: Vec<Vec<String>> =
-        table.rows.iter().map(|row| row.iter().map(|cell| write_cell(cell)).collect()).collect();
+    let rows: Vec<Vec<String>> = table
+        .rows
+        .iter()
+        .zip(&table.colors)
+        .map(|(row, colors)| {
+            row.iter().zip(colors).map(|(c, color)| write_cell(c, *color)).collect()
+        })
+        .collect();
     let length = |text: &str| text.chars().count();
     let widths: Vec<usize> = (0..table.align.len())
         .map(|i| {

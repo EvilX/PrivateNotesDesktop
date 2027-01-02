@@ -4,7 +4,7 @@ use gtk::prelude::*;
 use private_notes::editor::Editor;
 use private_notes::editor::buffer::{RichBuffer, load, new_buffer, read};
 use private_notes::editor::table::TableCommand;
-use private_notes_core::markdown::{Align, Block, Kind, Span, Style, parse};
+use private_notes_core::markdown::{Align, Block, Color, Kind, Span, Style, parse};
 use private_notes_core::store::{Id, NoteFilter, Store};
 use std::rc::Rc;
 
@@ -51,6 +51,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(text: &str) -> Self {
+        // Настройки пользователя тесты не трогают. Каталог GLib запоминает один раз.
+        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let home = HOME.get_or_init(|| tempfile::tempdir().unwrap()).path();
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", home) };
+        assert!(gtk::glib::user_config_dir().starts_with(home));
         let dir = tempfile::tempdir().unwrap();
         let store = Rc::new(Store::open(dir.path()).unwrap());
         let project = store.create_project("Дом").unwrap();
@@ -885,4 +890,156 @@ fn title_has_no_line_breaks() {
     title.insert(&mut title.end_iter(), &"я".repeat(600));
     assert_eq!(f.editor.title().chars().count(), 500);
     assert!(f.editor.title().starts_with("бt на"));
+}
+
+fn color(text: &str) -> Option<Color> {
+    Some(text.parse().unwrap())
+}
+
+#[gtk::test]
+fn color_is_set_changed_and_reset() {
+    let f = Fixture::new("один два три\n");
+    f.select("два");
+    f.rich().set_color(false, color("#c01c28"));
+    assert_eq!(f.saved(), "один <span style=\"color:#c01c28\">два</span> три\n");
+    f.rich().set_color(false, color("#1a5fb4"));
+    f.rich().set_color(true, color("#fbeaa0"));
+    let both = "один <span style=\"color:#1a5fb4;background-color:#fbeaa0\">два</span> три\n";
+    assert_eq!(f.saved(), both);
+    let style = f.rich().current_style();
+    assert_eq!((style.ink, style.marker), (color("#1a5fb4"), color("#fbeaa0")));
+    f.rich().set_color(true, None);
+    assert_eq!(f.saved(), "один <span style=\"color:#1a5fb4\">два</span> три\n");
+    f.editor.undo();
+    assert_eq!(f.saved(), both);
+
+    // Без выделения сбрасывается весь отрезок.
+    f.after("дв");
+    f.rich().set_color(false, None);
+    f.rich().set_color(true, None);
+    assert_eq!(f.saved(), "один два три\n");
+    f.typed("!");
+    assert_eq!(f.saved(), "один дв!а три\n");
+}
+
+#[gtk::test]
+fn typing_continues_the_color() {
+    let f = Fixture::new("а\n");
+    f.after("а");
+    f.rich().set_color(false, color("#c01c28"));
+    f.typed("б");
+    f.typed("в");
+    assert_eq!(f.saved(), "а<span style=\"color:#c01c28\">бв</span>\n");
+}
+
+/// Цвет текста виден и на своём фоне, и у ссылки, и у выполненного дела, в каком бы
+/// порядке их ни создали.
+#[gtk::test]
+fn text_color_wins() {
+    let f = Fixture::new(
+        "<span style=\"color:#123456;background-color:#ffff00\">а</span>\n\n\
+         - [x] <span style=\"color:#123456\">[б](http://x)</span>\n",
+    );
+    for text in ["а", "б"] {
+        f.after(text);
+        let mut at = f.rich().cursor();
+        at.backward_char();
+        let mut tags = at.tags();
+        tags.sort_by_key(|tag| tag.priority());
+        let shown = tags.iter().rev().find(|tag| tag.is_foreground_set()).unwrap();
+        assert_eq!(shown.name().as_deref(), Some("t:#123456"), "{text}");
+    }
+}
+
+#[gtk::test]
+fn cell_color_moves_with_its_cell() {
+    use TableCommand::*;
+    let f = Fixture::new("| a | b |\n| - | - |\n| 1 | 2 |\n");
+    f.cell(1, 0);
+    f.editor.run_table(Color(color("#c5ecc9")));
+    assert!(f.saved().contains("| <!-- bg:#c5ecc9 -->1 | 2 |"), "{}", f.text());
+    assert_eq!(f.editor.table_state().unwrap().color, color("#c5ecc9"));
+    for (command, row) in [
+        (RowUp, "| <!-- bg:#c5ecc9 -->1 | 2 |"),
+        (ColumnForward, "| 2 | <!-- bg:#c5ecc9 -->1 |"),
+        (ColumnLeft, "| 2 |   | <!-- bg:#c5ecc9 -->1 |"),
+        (RowAbove, "| 2 |   | <!-- bg:#c5ecc9 -->1 |"),
+        (RowDelete, "| 2 |   | <!-- bg:#c5ecc9 -->1 |"),
+        (ColumnDelete, "| 2 | <!-- bg:#c5ecc9 -->1 |"),
+    ] {
+        f.editor.run_table(command);
+        assert!(f.saved().contains(row), "{command:?}\n{}", f.text());
+    }
+    f.editor.undo();
+    assert!(f.saved().contains("| 2 |   | <!-- bg:#c5ecc9 -->1 |"), "{}", f.text());
+    f.cell(0, 2);
+    f.editor.run_table(Color(None));
+    assert!(!f.saved().contains("bg:"), "{}", f.text());
+}
+
+/// По ссылке на файл щелчок ставит курсор, а открывает её кнопка под текстом.
+#[gtk::test]
+fn link_under_the_cursor_can_be_opened() {
+    use private_notes::editor::EditorEvent;
+    let id = Id::new_v4();
+    let f = Fixture::new(&format!("до [план.pdf](attachment:{id}) после\n\n| x |\n| - |\n"));
+    let opened = Rc::new(std::cell::Cell::new(None));
+    let log = opened.clone();
+    f.editor.set_listener(move |event| {
+        if let EditorEvent::OpenFile(id) = event {
+            log.set(Some(id));
+        }
+    });
+    let window = gtk::Window::builder().default_width(900).build();
+    window.set_child(Some(f.editor.widget()));
+    window.present();
+    let open = || {
+        find(f.editor.widget(), &|b: &gtk::Button| b.has_css_class("link-open") && b.is_mapped())
+    };
+    f.after("до");
+    wait(50);
+    assert!(open().is_none());
+    for place in ["пла", "до план.pdf"] {
+        f.after(place);
+        wait(50);
+        open().expect(place).emit_clicked();
+        assert_eq!(opened.take(), Some(id), "{place}");
+    }
+    let remove = find(f.editor.widget(), &|b: &gtk::Button| {
+        b.tooltip_text().as_deref() == Some("Remove Link")
+    });
+    remove.unwrap().emit_clicked();
+    wait(50);
+    assert!(open().is_none());
+    assert!(f.saved().starts_with("до план.pdf после"), "{}", f.text());
+    window.destroy();
+}
+
+/// Кнопка применяет последний цвет, повторно — снимает, палитра меняет его.
+#[gtk::test]
+fn color_buttons() {
+    let f = Fixture::new("слово\n\n| x |\n| - |\n");
+    let window = gtk::Window::builder().default_width(900).build();
+    window.set_child(Some(f.editor.widget()));
+    window.present();
+    let press = |name: &str| {
+        let button =
+            find(f.editor.widget(), &|b: &gtk::Button| b.tooltip_text().as_deref() == Some(name));
+        button.expect(name).emit_clicked();
+    };
+    f.select("слово");
+    press("Text Color");
+    assert_eq!(f.saved().lines().next(), Some("<span style=\"color:#c01c28\">слово</span>"));
+    press("Text Color");
+    assert_eq!(f.saved().lines().next(), Some("слово"));
+    press("Blue"); // первая палитра — у цвета текста
+    assert_eq!(f.saved().lines().next(), Some("<span style=\"color:#1a5fb4\">слово</span>"));
+    let saved =
+        std::fs::read_to_string(gtk::glib::user_config_dir().join("private-notes/settings.ini"))
+            .unwrap();
+    assert!(saved.contains("color_ink=#1a5fb4"), "{saved}");
+    f.cell(0, 0);
+    press("Cell Color");
+    assert!(f.saved().contains("| <!-- bg:#fbeaa0 -->x |"), "{}", f.text());
+    window.destroy();
 }

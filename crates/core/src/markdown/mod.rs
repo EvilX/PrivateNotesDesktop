@@ -3,12 +3,14 @@
 //! Каждый блок помнит свой исходник, поэтому незатронутые блоки записываются байт
 //! в байт. То, что модель не выражает, остаётся блоком `Raw` с исходным markdown.
 
+mod color;
 mod excerpt;
 mod image_size;
 mod inline;
 mod parse;
 mod render;
 
+pub use color::Color;
 pub use excerpt::excerpt;
 pub use image_size::{split_alt, with_width};
 pub use parse::{parse, replace_target};
@@ -24,6 +26,10 @@ pub struct Style {
     pub strike: bool,
     pub code: bool,
     pub link: Option<String>,
+    /// Цвет текста.
+    pub ink: Option<Color>,
+    /// Цвет фона под текстом.
+    pub marker: Option<Color>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,11 +71,17 @@ pub enum Align {
 pub struct Table {
     pub align: Vec<Align>,
     pub rows: Vec<Vec<Vec<Span>>>,
+    /// Фон ячеек.
+    pub colors: Vec<Vec<Option<Color>>>,
 }
 
 impl Table {
     pub fn empty(rows: usize, columns: usize) -> Self {
-        Table { align: vec![Align::None; columns], rows: vec![vec![Vec::new(); columns]; rows] }
+        Table {
+            align: vec![Align::None; columns],
+            rows: vec![vec![Vec::new(); columns]; rows],
+            colors: vec![vec![None; columns]; rows],
+        }
     }
 }
 
@@ -147,6 +159,10 @@ pub fn normalize(blocks: Vec<Block>) -> Vec<Block> {
                     continue;
                 }
                 table.align.resize(columns, Align::None);
+                table.colors.resize(table.rows.len(), Vec::new());
+                for row in &mut table.colors {
+                    row.resize(columns, None);
+                }
                 for row in &mut table.rows {
                     row.resize(columns, Vec::new());
                     for cell in row {

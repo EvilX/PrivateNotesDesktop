@@ -4,6 +4,7 @@
 use crate::config;
 use adw::prelude::*;
 use gtk::{gdk, glib};
+use private_notes_core::markdown::Color;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 
@@ -51,12 +52,27 @@ Palette { id: "vs-code", name: "VS Code", light: Scheme { text: 0x020202, back: 
 Palette { id: "xterm", name: "XTerm", light: Scheme { text: 0x000000, back: 0xffffff, header: None, colors: [0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd] }, dark: Scheme { text: 0xffffff, back: 0x000000, header: None, colors: [0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd] } },
 ];
 
+/// Готовые цвета заметки: как записаны и как видны в тёмной теме. Те же, что в веб-клиенте.
+#[rustfmt::skip]
+pub const INKS: [(u32, u32); 8] = [
+    (0xc01c28, 0xff7b83), (0xc64600, 0xffa45c), (0x9a6700, 0xe5c04b), (0x26723a, 0x7bd88f),
+    (0x0b7285, 0x5fd0e0), (0x1a5fb4, 0x8ab8ff), (0x813d9c, 0xd59cf0), (0x77767b, 0xa9a9b0),
+];
+#[rustfmt::skip]
+pub const MARKERS: [(u32, u32); 8] = [
+    (0xf9c6c9, 0x6b2329), (0xffd8b5, 0x6b3d16), (0xfbeaa0, 0x5e4b10), (0xc5ecc9, 0x1f5230),
+    (0xbfe9ef, 0x174f59), (0xcbdffa, 0x22457a), (0xe6d0f0, 0x4f2d63), (0xdddde1, 0x4a4a50),
+];
+
 thread_local! {
     static CURRENT: Cell<usize> = Cell::new(default());
     static ZOOM: Cell<u32> = const { Cell::new(100) };
     static PROVIDER: RefCell<Option<gtk::CssProvider>> = const { RefCell::new(None) };
     /// Теги ссылок: цвет текста в редакторе из CSS не взять.
     static LINKS: RefCell<Vec<glib::WeakRef<gtk::TextTag>>> = const { RefCell::new(Vec::new()) };
+    /// Теги цвета: `true` — фон под текстом.
+    static COLORS: RefCell<Vec<(glib::WeakRef<gtk::TextTag>, bool, Color)>> =
+        const { RefCell::new(Vec::new()) };
     /// Теги с отступом, который растёт вместе с текстом: сам отступ и добавка к нему.
     static INDENTS: RefCell<Vec<(glib::WeakRef<gtk::TextTag>, i32, i32)>> =
         const { RefCell::new(Vec::new()) };
@@ -167,6 +183,57 @@ fn link_color() -> gdk::RGBA {
     }
 }
 
+fn number(color: Color) -> u32 {
+    let [r, g, b] = color.0;
+    u32::from_be_bytes([0, r, g, b])
+}
+
+/// Готовый цвет в тёмной теме заменяется близким, но читаемым. Свой остаётся как выбран.
+fn shown(presets: &[(u32, u32)], color: Color) -> gdk::RGBA {
+    let color = number(color);
+    let preset = presets.iter().find(|(light, _)| *light == color);
+    let dark = adw::StyleManager::default().is_dark();
+    rgba(preset.filter(|_| dark).map_or(color, |(_, dark)| *dark))
+}
+
+/// Как выглядит цвет текста.
+pub fn ink(color: Color) -> gdk::RGBA {
+    shown(&INKS, color)
+}
+
+/// Как выглядит цвет фона.
+pub fn marker(color: Color) -> gdk::RGBA {
+    shown(&MARKERS, color)
+}
+
+/// Чёрный или белый текст для своего цвета фона: обычный на нём мог бы не читаться.
+pub fn on_marker(color: Color) -> Option<u32> {
+    let color = number(color);
+    let preset = MARKERS.iter().any(|(light, _)| *light == color);
+    let black = contrast(color, 0) >= contrast(color, 0xffffff);
+    (!preset).then_some(if black { 0x1d1d20 } else { 0xffffff })
+}
+
+/// Цветной текст заметки: меняется вместе с темой.
+pub fn color_tag(tag: &gtk::TextTag, back: bool, color: Color) {
+    paint(tag, back, color);
+    COLORS.with_borrow_mut(|tags| {
+        tags.retain(|(tag, ..)| tag.upgrade().is_some());
+        tags.push((tag.downgrade(), back, color));
+    });
+}
+
+fn paint(tag: &gtk::TextTag, back: bool, color: Color) {
+    if back {
+        tag.set_background_rgba(Some(&marker(color)));
+        if let Some(text) = on_marker(color) {
+            tag.set_foreground_rgba(Some(&rgba(text)));
+        }
+    } else {
+        tag.set_foreground_rgba(Some(&ink(color)));
+    }
+}
+
 fn apply() {
     let Some(display) = gdk::Display::default() else { return };
     let provider = PROVIDER.with_borrow_mut(|provider| {
@@ -183,6 +250,13 @@ fn apply() {
     LINKS.with_borrow(|links| {
         for tag in links.iter().filter_map(|link| link.upgrade()) {
             tag.set_foreground_rgba(Some(&color));
+        }
+    });
+    COLORS.with_borrow(|tags| {
+        for (tag, back, color) in tags {
+            if let Some(tag) = tag.upgrade() {
+                paint(&tag, *back, *color);
+            }
         }
     });
     INDENTS.with_borrow(|tags| {

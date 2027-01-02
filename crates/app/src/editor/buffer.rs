@@ -10,7 +10,7 @@ use crate::palette;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use private_notes_core::markdown::{
-    Block, Kind, LINE_BREAK, Span, Style, Table, render, split_alt,
+    Block, Color, Kind, LINE_BREAK, Span, Style, Table, render, split_alt,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -137,11 +137,39 @@ fn tag(buffer: &gtk::TextBuffer, name: &str) -> gtk::TextTag {
                 palette::color_link(&tag);
                 tag.set_underline(gtk::pango::Underline::Single);
             }
-            _ => {}
+            _ => {
+                if let Some(color) = parse_color(name, INK) {
+                    palette::color_tag(&tag, false, color);
+                } else if let Some(color) = parse_color(name, MARKER) {
+                    palette::color_tag(&tag, true, color);
+                }
+            }
         },
     }
+    // Порядок тегов решает, чей цвет виден: фон важнее остального, цвет текста важнее
+    // подобранного под фон. Две метки отделяют эти группы.
+    let limit = match name {
+        _ if name.starts_with(INK) => None,
+        _ if name.starts_with(MARKER) => Some("colors:ink"),
+        _ => Some("colors:marker"),
+    };
+    if limit != Some("colors:marker") && table.lookup("colors:ink").is_none() {
+        table.add(&gtk::TextTag::new(Some("colors:marker")));
+        table.add(&gtk::TextTag::new(Some("colors:ink")));
+    }
     table.add(&tag);
+    if let Some(limit) = limit.and_then(|name| table.lookup(name)) {
+        tag.set_priority(limit.priority());
+    }
     tag
+}
+
+/// Начала имён тегов: цвет текста и фон под ним.
+const INK: &str = "t:";
+const MARKER: &str = "m:";
+
+fn parse_color(name: &str, prefix: &str) -> Option<Color> {
+    name.strip_prefix(prefix)?.parse().ok()
 }
 
 fn style_tags(buffer: &gtk::TextBuffer, style: &Style) -> Vec<gtk::TextTag> {
@@ -156,6 +184,8 @@ fn style_tags(buffer: &gtk::TextBuffer, style: &Style) -> Vec<gtk::TextTag> {
     if let Some(link) = &style.link {
         names.push(format!("l:{link}"));
     }
+    names.extend(style.ink.map(|color| format!("{INK}{color}")));
+    names.extend(style.marker.map(|color| format!("{MARKER}{color}")));
     names.iter().map(|name| tag(buffer, name)).collect()
 }
 
@@ -174,6 +204,10 @@ fn style_of(tags: &[gtk::TextTag]) -> Style {
             name => {
                 if let Some(link) = name.strip_prefix("l:") {
                     style.link = Some(link.into());
+                } else if let Some(color) = parse_color(name, INK) {
+                    style.ink = Some(color);
+                } else if let Some(color) = parse_color(name, MARKER) {
+                    style.marker = Some(color);
                 }
             }
         }
@@ -940,6 +974,8 @@ impl RichBuffer {
                             strike: c.strike && style.strike,
                             code: c.code && style.code,
                             link: if c.link == style.link { c.link } else { None },
+                            ink: c.ink.filter(|_| c.ink == style.ink),
+                            marker: c.marker.filter(|_| c.marker == style.marker),
                         },
                     });
                 }
@@ -983,7 +1019,7 @@ impl RichBuffer {
             self.step_out();
             let (start, end) = match self.buffer.selection_bounds() {
                 Some(bounds) => bounds,
-                None => match self.link_bounds(&self.cursor()) {
+                None => match run_bounds(&self.cursor(), "l:") {
                     Some(bounds) => bounds,
                     None if url.is_empty() => return,
                     None => {
@@ -996,19 +1032,7 @@ impl RichBuffer {
                     }
                 },
             };
-            let mut old = Vec::new();
-            let mut at = start;
-            while at < end {
-                old.extend(
-                    at.tags().into_iter().filter(|t| t.name().is_some_and(|n| n.starts_with("l:"))),
-                );
-                if !at.forward_to_tag_toggle(None::<&gtk::TextTag>) {
-                    break;
-                }
-            }
-            for tag in old {
-                self.buffer.remove_tag(&tag, &start, &end);
-            }
+            self.remove_tags("l:", &start, &end);
             if !url.is_empty() {
                 self.buffer.apply_tag(&tag(&self.buffer, &format!("l:{url}")), &start, &end);
             }
@@ -1016,21 +1040,56 @@ impl RichBuffer {
         });
     }
 
-    fn link_bounds(&self, at: &gtk::TextIter) -> Option<(gtk::TextIter, gtk::TextIter)> {
-        let find = |iter: &gtk::TextIter| {
-            iter.tags().into_iter().find(|t| t.name().is_some_and(|n| n.starts_with("l:")))
-        };
-        let mut start = *at;
-        let tag = find(&start).or_else(|| {
-            start.backward_char();
-            find(&start)
-        })?;
-        let mut end = start;
-        if !start.starts_tag(Some(&tag)) {
-            start.backward_to_tag_toggle(Some(&tag));
+    /// Снимает теги, имя которых начинается с `prefix`.
+    fn remove_tags(&self, prefix: &str, start: &gtk::TextIter, end: &gtk::TextIter) {
+        let mut old = Vec::new();
+        let mut at = *start;
+        while at < *end {
+            old.extend(find_tag(&at, prefix));
+            if !at.forward_to_tag_toggle(None::<&gtk::TextTag>) {
+                break;
+            }
         }
-        end.forward_to_tag_toggle(Some(&tag));
-        Some((start, end))
+        for tag in old {
+            self.buffer.remove_tag(&tag, start, end);
+        }
+    }
+
+    /// Цвет выделения или текста, который введут дальше. Без выделения сброс убирает
+    /// цвет со всего отрезка под курсором.
+    pub fn set_color(&self, back: bool, color: Option<Color>) {
+        if is_plain(&self.current_kind()) {
+            return;
+        }
+        let prefix = if back { MARKER } else { INK };
+        let mut style = self.current_style();
+        *(if back { &mut style.marker } else { &mut style.ink }) = color;
+        let (start, end) = match self.buffer.selection_bounds() {
+            Some(bounds) => bounds,
+            None => {
+                let run = run_bounds(&self.cursor(), prefix).filter(|_| color.is_none());
+                if let Some((start, end)) = run {
+                    self.edit(|| self.remove_tags(prefix, &start, &end));
+                }
+                *self.typing.borrow_mut() = Some(style);
+                return;
+            }
+        };
+        self.edit(|| {
+            self.remove_tags(prefix, &start, &end);
+            if let Some(color) = color {
+                let tag = tag(&self.buffer, &format!("{prefix}{color}"));
+                self.buffer.apply_tag(&tag, &start, &end);
+            }
+        });
+    }
+
+    /// Ссылка под курсором или одна на всё выделение.
+    pub fn current_link(&self) -> Option<String> {
+        if self.buffer.has_selection() {
+            return self.current_style().link;
+        }
+        self.link_at(&run_bounds(&self.cursor(), "l:")?.0)
     }
 
     pub fn link_at(&self, at: &gtk::TextIter) -> Option<String> {
@@ -1358,6 +1417,25 @@ fn flatten(blocks: &[Block]) -> Vec<Span> {
     spans
 }
 
+fn find_tag(at: &gtk::TextIter, prefix: &str) -> Option<gtk::TextTag> {
+    at.tags().into_iter().find(|t| t.name().is_some_and(|n| n.starts_with(prefix)))
+}
+
+/// Границы ссылки или цвета у места `at`, в том числе когда оно с краю.
+fn run_bounds(at: &gtk::TextIter, prefix: &str) -> Option<(gtk::TextIter, gtk::TextIter)> {
+    let mut start = *at;
+    let tag = find_tag(&start, prefix).or_else(|| {
+        start.backward_char();
+        find_tag(&start, prefix)
+    })?;
+    let mut end = start;
+    if !start.starts_tag(Some(&tag)) {
+        start.backward_to_tag_toggle(Some(&tag));
+    }
+    end.forward_to_tag_toggle(Some(&tag));
+    Some((start, end))
+}
+
 /// Стиль вставки между `from` и `to`: как у символа слева, но ссылка продолжается
 /// только внутри неё самой.
 fn style_at(from: &gtk::TextIter, to: &gtk::TextIter) -> Style {
@@ -1388,7 +1466,7 @@ pub fn moved_targets(old: &[Block], new: &[Block]) -> Option<HashMap<String, Str
                 let shape = |table: &Table| -> Vec<Vec<usize>> {
                     table.rows.iter().map(|row| row.iter().map(Vec::len).collect()).collect()
                 };
-                old.align == new.align && shape(old) == shape(new)
+                old.align == new.align && old.colors == new.colors && shape(old) == shape(new)
             }
             (old, new) => old == new,
         };

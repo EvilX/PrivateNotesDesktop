@@ -1,6 +1,7 @@
 //! Текст со стилями внутри блока: нормальная форма и запись в markdown.
 
-use super::{LINE_BREAK, Span, Style, split_alt};
+use super::color::write_span;
+use super::{Color, LINE_BREAK, Span, Style, split_alt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
@@ -50,6 +51,10 @@ impl Unit {
     }
 }
 
+fn colors(style: &Style) -> (Option<Color>, Option<Color>) {
+    (style.ink, style.marker)
+}
+
 /// Выделения, открытые на символе, от внешнего к внутреннему. Число отличает
 /// выделение от такого же, но открытого заново.
 type Stack = Vec<(Mark, usize)>;
@@ -58,7 +63,7 @@ type Stack = Vec<(Mark, usize)>;
 /// длится дольше.
 fn stacks(units: &[Unit]) -> Vec<Stack> {
     let same_segment = |a: usize, b: usize| match (units[a].style(), units[b].style()) {
-        (Some(a), Some(b)) => a.link == b.link,
+        (Some(a), Some(b)) => a.link == b.link && colors(a) == colors(b),
         _ => false,
     };
     // Где заканчивается стиль, начатый на символе.
@@ -149,7 +154,10 @@ fn trim_links(units: &mut [Unit]) {
     for (step, i) in order.into_iter().enumerate() {
         let outer = if step < units.len() { i.checked_sub(1) } else { Some(i + 1) };
         let outer = outer.and_then(|j| units.get(j)).and_then(Unit::style);
-        let same = outer.is_some_and(|s| Some(&s.link) == units[i].style().map(|s| &s.link));
+        // Смена цвета делит ссылку на две, а переносом она заканчиваться не может.
+        let same = outer.zip(units[i].style()).is_some_and(|(outer, style)| {
+            outer.link == style.link && (!units[i].is_break() || colors(outer) == colors(style))
+        });
         if units[i].space()
             && !same
             && let Unit::Char(_, style) = &mut units[i]
@@ -286,10 +294,14 @@ fn tokens(units: &[Unit], strategy: Strategy) -> Vec<Token> {
     let mut out = Vec::new();
     let mut open: Vec<(Mark, usize, String)> = Vec::new();
     let mut link: Option<&String> = None;
+    // Цвет снаружи от ссылок и выделений.
+    let mut color = (None, None);
     let mut i = 0;
     while i < units.len() {
         let next_link = units[i].style().and_then(|s| s.link.as_ref());
-        let keep = if link == next_link {
+        let next_color = units[i].style().map_or((None, None), colors);
+        let recolor = color != next_color;
+        let keep = if link == next_link && !recolor {
             open.iter().zip(&stacks[i]).take_while(|(a, b)| (a.0, a.1) == **b).count()
         } else {
             0
@@ -297,9 +309,18 @@ fn tokens(units: &[Unit], strategy: Strategy) -> Vec<Token> {
         while open.len() > keep {
             out.push(Token::Mark(open.pop().unwrap().2));
         }
-        if link != next_link {
+        if link != next_link || recolor {
             if let Some(url) = link {
                 out.push(Token::LinkEnd(url.clone()));
+            }
+            if recolor {
+                if color != (None, None) {
+                    out.push(Token::Verbatim("</span>".into()));
+                }
+                if next_color != (None, None) {
+                    out.push(Token::Verbatim(write_span(next_color.0, next_color.1)));
+                }
+                color = next_color;
             }
             if next_link.is_some() {
                 out.push(Token::LinkStart);
@@ -356,6 +377,9 @@ fn tokens(units: &[Unit], strategy: Strategy) -> Vec<Token> {
     }
     if let Some(url) = link {
         out.push(Token::LinkEnd(url.clone()));
+    }
+    if color != (None, None) {
+        out.push(Token::Verbatim("</span>".into()));
     }
     if strategy.isolate {
         for i in 0..out.len() {

@@ -287,6 +287,39 @@ fn attachments_follow_the_note() {
     assert_eq!(counts.borrow().last(), Some(&Some((0, 0))));
 }
 
+#[gtk::test]
+fn attachment_is_renamed() {
+    use private_notes::files::Files;
+    let name = Mutex::new("план.pdf".to_owned());
+    let (base, calls) = serve(move |call, body| {
+        let mut name = name.lock().unwrap();
+        if call.starts_with("PATCH") {
+            *name = body["filename"].as_str().unwrap().into();
+        }
+        let file = json!({"id": ID, "filename": *name, "content_type": "application/pdf",
+            "size": 2048, "is_image": false, "url": "/x"});
+        if call.starts_with("PATCH") {
+            return (200, file);
+        }
+        (
+            200,
+            json!({"id": ID, "project": ID, "category": null, "title": "t", "sort": 0,
+            "version": 1, "updated_at": "", "text": "", "attachments": [file]}),
+        )
+    });
+    let window = window("Rename");
+    let files = Files::new(|_| ());
+    window.set_content(Some(files.widget()));
+    files.follow(Some(remote(base)), ID.parse().ok(), 0, false);
+    assert!(wait(|| shows(files.widget(), "план.pdf")));
+    files.rename(ID.parse().unwrap(), "проект.pdf");
+    assert!(wait(|| shows(files.widget(), "проект.pdf") && !shows(files.widget(), "план.pdf")));
+    let calls = calls.lock().unwrap();
+    let call = calls.iter().find(|(call, _)| call.starts_with("PATCH")).unwrap();
+    assert!(call.0.ends_with(&format!("/attachments/{ID}")), "{}", call.0);
+    assert_eq!(call.1, json!({"filename": "проект.pdf"}));
+}
+
 /// Занятое место в аккаунте. Старый сервер его не считает, тогда раздела нет.
 #[gtk::test]
 fn account_shows_used_space() {

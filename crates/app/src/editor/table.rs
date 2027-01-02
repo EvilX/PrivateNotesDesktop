@@ -5,11 +5,11 @@
 
 use super::buffer::{Images, RichBuffer};
 use super::view::RichView;
-use crate::tr;
+use crate::{palette, tr};
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, pango};
-use private_notes_core::markdown::{Align, Span, Table};
+use private_notes_core::markdown::{Align, Color, Span, Table};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -42,6 +42,8 @@ pub enum TableCommand {
     ColumnDelete,
     /// Повторный выбор возвращает выравнивание по умолчанию.
     Align(Align),
+    /// Фон ячейки.
+    Color(Option<Color>),
     Delete,
 }
 
@@ -56,11 +58,13 @@ pub fn change(
     let mut add_column = |at: usize| {
         table.align.insert(at, Align::None);
         table.rows.iter_mut().for_each(|row| row.insert(at, Vec::new()));
+        table.colors.iter_mut().for_each(|row| row.insert(at, None));
     };
     match command {
         TableCommand::RowAbove | TableCommand::RowBelow => {
             let at = if command == TableCommand::RowAbove { row } else { row + 1 };
             table.rows.insert(at, vec![Vec::new(); columns]);
+            table.colors.insert(at, vec![None; columns]);
             return Some((at, column));
         }
         TableCommand::ColumnLeft => add_column(column),
@@ -70,10 +74,12 @@ pub fn change(
         }
         TableCommand::RowUp if row > 0 => {
             table.rows.swap(row, row - 1);
+            table.colors.swap(row, row - 1);
             return Some((row - 1, column));
         }
         TableCommand::RowDown if row + 1 < rows => {
             table.rows.swap(row, row + 1);
+            table.colors.swap(row, row + 1);
             return Some((row + 1, column));
         }
         TableCommand::ColumnBack | TableCommand::ColumnForward => {
@@ -84,22 +90,28 @@ pub fn change(
             if let Some(to) = to {
                 table.align.swap(column, to);
                 table.rows.iter_mut().for_each(|row| row.swap(column, to));
+                table.colors.iter_mut().for_each(|row| row.swap(column, to));
                 return Some((row, to));
             }
         }
         TableCommand::RowDelete => {
             table.rows.remove(row);
+            table.colors.remove(row);
             return (rows > 1).then(|| (row.min(rows.saturating_sub(2)), column));
         }
         TableCommand::ColumnDelete => {
             table.align.remove(column);
             table.rows.iter_mut().for_each(|row| drop(row.remove(column)));
+            for row in &mut table.colors {
+                row.remove(column);
+            }
             return (columns > 1).then(|| (row, column.min(columns.saturating_sub(2))));
         }
         TableCommand::Align(align) => {
             let now = &mut table.align[column];
             *now = if *now == align { Align::None } else { align };
         }
+        TableCommand::Color(color) => table.colors[row][column] = color,
         TableCommand::Delete => return None,
         TableCommand::RowUp | TableCommand::RowDown => {}
     }
@@ -221,6 +233,7 @@ mod imp {
     pub struct TableView {
         pub cells: RefCell<Vec<Vec<Rc<TableCell>>>>,
         pub align: RefCell<Vec<Align>>,
+        pub colors: RefCell<Vec<Vec<Option<Color>>>>,
         /// Ширина поля заметки.
         pub available: RefCell<Option<Rc<Cell<i32>>>>,
         /// Ширина, в которую помещаются картинки.
@@ -298,6 +311,20 @@ mod imp {
             };
             if let Some(height) = heights.first() {
                 fill(0, 0, total_x, height + 2 * PAD_Y + 2 * LINE, 0.06);
+            }
+            let mut y = LINE;
+            for (row, height) in self.colors.borrow().iter().zip(&heights) {
+                let (mut x, height) = (LINE, height + 2 * PAD_Y);
+                for (color, width) in row.iter().zip(&widths) {
+                    let width = width + 2 * PAD_X;
+                    if let Some(color) = color {
+                        let size = (width as f32, height as f32);
+                        let area = graphene::Rect::new(x as f32, y as f32, size.0, size.1);
+                        snapshot.append_color(&palette::marker(*color), &area);
+                    }
+                    x += width + LINE;
+                }
+                y += height + LINE;
             }
             let (mut x, mut y) = (0, 0);
             fill(x, 0, LINE, total_y, 0.2);
@@ -385,6 +412,7 @@ impl TableView {
         self.clear();
         let imp = self.imp();
         imp.align.borrow_mut().clone_from(&table.align);
+        imp.colors.borrow_mut().clone_from(&table.colors);
         let mut cells = Vec::new();
         for (row, line) in table.rows.iter().enumerate() {
             let line = line.iter().zip(&table.align).enumerate();
@@ -424,6 +452,11 @@ impl TableView {
         if row == 0 {
             view.add_css_class("note-cell-header");
         }
+        match self.cell_color(row, column).and_then(palette::on_marker) {
+            Some(0xffffff) => view.add_css_class("on-dark"),
+            Some(_) => view.add_css_class("on-light"),
+            None => {}
+        }
         let (row, column) = (row + 1, column + 1);
         let name =
             tr!(format!("Row {row}, column {column}"), format!("Строка {row}, столбец {column}"));
@@ -459,6 +492,7 @@ impl TableView {
         Table {
             align: imp.align.borrow().clone(),
             rows: imp.cells.borrow().iter().map(read).collect(),
+            colors: imp.colors.borrow().clone(),
         }
     }
 
@@ -468,6 +502,11 @@ impl TableView {
 
     pub fn align(&self, column: usize) -> Align {
         self.imp().align.borrow().get(column).copied().unwrap_or_default()
+    }
+
+    /// Фон ячейки. Просто `color` у виджета — цвет текста.
+    pub fn cell_color(&self, row: usize, column: usize) -> Option<Color> {
+        *self.imp().colors.borrow().get(row)?.get(column)?
     }
 
     pub fn cell(&self, row: usize, column: usize) -> Option<Rc<TableCell>> {
