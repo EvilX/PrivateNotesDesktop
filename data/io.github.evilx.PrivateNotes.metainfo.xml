@@ -15,6 +15,15 @@
   <url type="homepage">https://github.com/EvilX/PrivateNotesDesktop</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.3.0" date="2027-01-02">
+      <description>
+        <ul>
+          <li>Text color, highlight color and table cell color, with a palette, any other color and reset</li>
+          <li>A link under the cursor can be opened, edited or removed in the line below the text; files open too</li>
+          <li>Attachments can be renamed (needs an updated server)</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.0" date="2027-01-02">
       <description>
         <ul>
