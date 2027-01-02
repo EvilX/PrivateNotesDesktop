@@ -3,7 +3,7 @@
 %global app_id io.github.evilx.PrivateNotes
 
 Name:           private-notes
-Version:        1.1.0
+Version:        1.2.0
 Release:        1%{?dist}
 Summary:        Notes on your own server, available offline
 License:        Apache-2.0
@@ -62,6 +62,11 @@ cargo test --release --offline --locked -p private-notes-core
 %{_datadir}/icons/hicolor/symbolic/apps/%{app_id}-symbolic.svg
 
 %changelog
+* Sat Jan 02 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 1.2.0-1
+- Overview: the first tab with the account, note count, space used and the ten latest notes
+- Long titles are wrapped in the note and take up to three lines in the list
+- The window no longer starts small before it is maximized, and the column widths are kept
+
 * Sat Jan 02 2027 Leonid Nasedkin <leonidnasedkin@gmail.com> - 1.1.0-1
 - Tables: a panel in the editor inserts a table, edits its rows and columns and aligns them
 - The window opens where it was closed, with the same size

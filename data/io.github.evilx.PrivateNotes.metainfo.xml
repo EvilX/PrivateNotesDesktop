@@ -15,6 +15,15 @@
   <url type="homepage">https://github.com/EvilX/PrivateNotesDesktop</url>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.0" date="2027-01-02">
+      <description>
+        <ul>
+          <li>Overview: the first tab with the account, note count, space used and the ten latest notes</li>
+          <li>Long titles are wrapped in the note and take up to three lines in the list</li>
+          <li>The window no longer starts small before it is maximized, and the column widths are kept</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.0" date="2027-01-02">
       <description>
         <ul>
